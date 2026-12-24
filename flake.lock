@@ -3,11 +3,11 @@
     "go-the-dice": {
       "flake": false,
       "locked": {
-        "lastModified": 1798130249,
-        "narHash": "sha256-WE5YBmo7iYQivyfiTFnlTcL/XCxXE/s6+9PAxaVi/J0=",
+        "lastModified": 1798139111,
+        "narHash": "sha256-TIwzU/Z1KnM52zCt16shafB6wwi3oiT7J3DpXbld9Sg=",
         "owner": "daibar",
         "repo": "go-the-dice",
-        "rev": "6e68763b8646938ebe246f81674796908a6cb225",
+        "rev": "0ee5002ee3a2a9af90b972334c9469a6aa14d33c",
         "type": "github"
       },
       "original": {
@@ -19,11 +19,11 @@
     "go-the-tarot": {
       "flake": false,
       "locked": {
-        "lastModified": 1798130436,
-        "narHash": "sha256-oddlBLX1u3wg6otaY6S8AoCXlTnFYVARBg8y/s4xYQc=",
+        "lastModified": 1798139112,
+        "narHash": "sha256-jTQBZJtLb3KBNsPrU4lf874HS+PorEx1mfQstMZyvK0=",
         "owner": "daibar",
         "repo": "go-the-tarot",
-        "rev": "5f51d09f5e50fd955d86590798670a9bb2100c54",
+        "rev": "ea7e15faa05649b6ca318eef5a5f3a32dd110ee2",
         "type": "github"
       },
       "original": {
