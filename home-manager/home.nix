@@ -17,6 +17,7 @@
     ./nvim.nix
     ./tmux.nix
     ./tui.nix
+    ./gtarot.nix
   ];
 
   nixpkgs = {

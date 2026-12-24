@@ -1,0 +1,43 @@
+diff --git a/select_linux.go b/select_linux.go
+new file mode 100644
+index 0000000..4cf8e5f
+--- /dev/null
++++ b/select_linux.go
+@@ -0,0 +1,9 @@
++package main
++
++import "syscall"
++
++// On Linux syscall.Select also returns how many descriptors are ready.
++func selectRead(n int, fds *syscall.FdSet, tv *syscall.Timeval) error {
++	_, err := syscall.Select(n, fds, nil, nil, tv)
++	return err
++}
+diff --git a/select_other.go b/select_other.go
+new file mode 100644
+index 0000000..133960f
+--- /dev/null
++++ b/select_other.go
+@@ -0,0 +1,9 @@
++//go:build !linux
++
++package main
++
++import "syscall"
++
++func selectRead(n int, fds *syscall.FdSet, tv *syscall.Timeval) error {
++	return syscall.Select(n, fds, nil, nil, tv)
++}
+diff --git a/term.go b/term.go
+index 336424a..050828d 100644
+--- a/term.go
++++ b/term.go
+@@ -349,7 +349,7 @@ func waitReadable(timeout time.Duration) (bool, error) {
+ 	var fds syscall.FdSet
+ 	fds.Bits[0] = 1
+ 	tv := syscall.NsecToTimeval(timeout.Nanoseconds())
+-	err := syscall.Select(1, &fds, nil, nil, &tv)
++	err := selectRead(1, &fds, &tv)
+ 	if err == syscall.EINTR {
+ 		// A signal arrived while select(2) was waiting — our own SIGWINCH
+ 		// handler fires one on every resize — and interrupted it before the

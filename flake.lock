@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "go-the-tarot": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1788279056,
+        "narHash": "sha256-ZM3BoaYz3wZXxb5eaL5osBV12lrcnt6TdOjCGi6GNBY=",
+        "owner": "daibar",
+        "repo": "go-the-tarot",
+        "rev": "ad00c9fddcd712f3f8e8b80086af6ce3340cdff2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "daibar",
+        "repo": "go-the-tarot",
+        "type": "github"
+      }
+    },
     "home-manager": {
       "inputs": {
         "nixpkgs": [
@@ -55,6 +71,7 @@
     },
     "root": {
       "inputs": {
+        "go-the-tarot": "go-the-tarot",
         "home-manager": "home-manager",
         "nixpkgs": "nixpkgs",
         "nixpkgs-unstable": "nixpkgs-unstable"

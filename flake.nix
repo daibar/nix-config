@@ -11,6 +11,11 @@
     home-manager.url = "github:nix-community/home-manager/release-23.05";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
 
+    # Tarot reader for the terminal (gtarot), built in home-manager/gtarot.nix.
+    # Update with: nix flake update go-the-tarot
+    go-the-tarot.url = "github:daibar/go-the-tarot";
+    go-the-tarot.flake = false;
+
     # TODO: Add any other flake you might need
     # hardware.url = "github:nixos/nixos-hardware";
 
