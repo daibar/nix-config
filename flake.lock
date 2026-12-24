@@ -3,11 +3,11 @@
     "go-the-tarot": {
       "flake": false,
       "locked": {
-        "lastModified": 1788279056,
-        "narHash": "sha256-ZM3BoaYz3wZXxb5eaL5osBV12lrcnt6TdOjCGi6GNBY=",
+        "lastModified": 1798126940,
+        "narHash": "sha256-4uvMP8LNRHJyqtbv9cui13U/ru/fPBE7tvkZQHzaq88=",
         "owner": "daibar",
         "repo": "go-the-tarot",
-        "rev": "ad00c9fddcd712f3f8e8b80086af6ce3340cdff2",
+        "rev": "d3f8f39e357c2aaaa4f2399ec9f06af374e79fbb",
         "type": "github"
       },
       "original": {

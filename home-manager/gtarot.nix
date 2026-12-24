@@ -12,9 +12,6 @@ in {
         url = "https://github.com/${pin.owner}/${pin.repo}/archive/${pin.rev}.tar.gz";
         sha256 = pin.narHash;
       };
-      # syscall.Select returns two values on Linux, so the Mac code doesn't compile there.
-      # Drop this once go-the-tarot has the fix.
-      patches = [./gtarot-linux.patch];
       vendorHash = null; # no Go dependencies
       postInstall = "mv $out/bin/go-the-tarot $out/bin/gtarot";
       meta.mainProgram = "gtarot";
