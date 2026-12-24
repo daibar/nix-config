@@ -1,13 +1,29 @@
 {
   "nodes": {
+    "go-the-dice": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798130249,
+        "narHash": "sha256-WE5YBmo7iYQivyfiTFnlTcL/XCxXE/s6+9PAxaVi/J0=",
+        "owner": "daibar",
+        "repo": "go-the-dice",
+        "rev": "6e68763b8646938ebe246f81674796908a6cb225",
+        "type": "github"
+      },
+      "original": {
+        "owner": "daibar",
+        "repo": "go-the-dice",
+        "type": "github"
+      }
+    },
     "go-the-tarot": {
       "flake": false,
       "locked": {
-        "lastModified": 1798126940,
-        "narHash": "sha256-4uvMP8LNRHJyqtbv9cui13U/ru/fPBE7tvkZQHzaq88=",
+        "lastModified": 1798130436,
+        "narHash": "sha256-oddlBLX1u3wg6otaY6S8AoCXlTnFYVARBg8y/s4xYQc=",
         "owner": "daibar",
         "repo": "go-the-tarot",
-        "rev": "d3f8f39e357c2aaaa4f2399ec9f06af374e79fbb",
+        "rev": "5f51d09f5e50fd955d86590798670a9bb2100c54",
         "type": "github"
       },
       "original": {
@@ -71,6 +87,7 @@
     },
     "root": {
       "inputs": {
+        "go-the-dice": "go-the-dice",
         "go-the-tarot": "go-the-tarot",
         "home-manager": "home-manager",
         "nixpkgs": "nixpkgs",

@@ -18,6 +18,7 @@
     ./tmux.nix
     ./tui.nix
     ./gtarot.nix
+    ./gdice.nix
   ];
 
   nixpkgs = {

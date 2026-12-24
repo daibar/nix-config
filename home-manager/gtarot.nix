@@ -13,6 +13,7 @@ in {
         sha256 = pin.narHash;
       };
       vendorHash = null; # no Go dependencies
+      subPackages = [ "." ]; # only the terminal program, not cmd/web
       postInstall = "mv $out/bin/go-the-tarot $out/bin/gtarot";
       meta.mainProgram = "gtarot";
     })

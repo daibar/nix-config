@@ -16,6 +16,11 @@
     go-the-tarot.url = "github:daibar/go-the-tarot";
     go-the-tarot.flake = false;
 
+    # Dice roller for the terminal (gdice), built in home-manager/gdice.nix.
+    # Update with: nix flake update go-the-dice
+    go-the-dice.url = "github:daibar/go-the-dice";
+    go-the-dice.flake = false;
+
     # TODO: Add any other flake you might need
     # hardware.url = "github:nixos/nixos-hardware";
 
