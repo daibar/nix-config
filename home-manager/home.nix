@@ -153,6 +153,14 @@
     userEmail = "dannyaibar@gmail.com";
   };
 
+  # GitHub CLI; also acts as git's credential helper for github.com,
+  # so HTTPS clones of private repos use the `gh auth login` token.
+  programs.gh = {
+    enable = true;
+    enableGitCredentialHelper = true;
+    settings.git_protocol = "https";
+  };
+
   programs.atuin = {
     enable = true;
     enableZshIntegration = true;
