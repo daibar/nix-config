@@ -32,6 +32,7 @@ if ! codex login status >/dev/null 2>&1; then
   echo "offload: Codex isn't signed in. Run: codex login --device-auth" >&2; exit 1
 fi
 
-args=(exec --sandbox "$mode" --cd "$dir" --ephemeral)
+# Sessions are kept in ~/.codex, which is how the dashboard counts Codex usage.
+args=(exec --sandbox "$mode" --cd "$dir")
 if [ "$1" = - ]; then exec codex "${args[@]}" -; fi
 exec codex "${args[@]}" -- "$1" </dev/null
