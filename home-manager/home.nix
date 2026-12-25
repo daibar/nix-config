@@ -19,6 +19,7 @@
     ./tui.nix
     ./gtarot.nix
     ./gdice.nix
+    ./codex.nix
   ];
 
   nixpkgs = {
