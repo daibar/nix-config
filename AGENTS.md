@@ -1,0 +1,24 @@
+# nix-config
+
+Home-manager and NixOS config. This repo is **public**: no secrets, private hostnames or personal details.
+
+- `home-manager/home.nix` is the entry point; each tool with real config has its own file next to it.
+- It's written for the Mac (`daibar@mac`). Other machines import `home.nix` directly from their own
+  flake and pass only `pkgs` and `unstable`, so modules can't rely on `inputs`; see `gdice.nix`.
+- `nixpkgs` is pinned to 23.05. Take newer packages from `unstable`. Don't bump pins as a side effect.
+- Flakes only see files git knows about: `git add` new files before building.
+- Merging here changes no machine. Each one picks it up when its own lock or checkout is updated.
+
+## Working here
+
+- Work on a branch and open a pull request. Don't merge without the owner's say-so.
+- Before committing, check that the config still evaluates.
+
+## Two agents, one set of instructions
+
+Claude Code and Codex both work in this repo. This file is for both; `CLAUDE.md` only points here.
+
+`offload "task"` hands a self-contained job to Codex and prints the answer. It's read-only unless you
+pass `-w`. Good for a second opinion, a wide search or a mechanical edit. Give it all the context it
+needs, treat the result as unreviewed work, and read the diff before committing. If you are Codex,
+don't call it.
