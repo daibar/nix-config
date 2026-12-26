@@ -94,3 +94,40 @@ and unignored files and the Git index.
 
 Run the offline stand-in tests with
 `python3 -m unittest discover -s tests`.
+
+### Moving a job to another machine
+
+Sync is opt-in. Add this `sync` object to `~/.config/offload/config.json` on
+both machines. Use a private bucket, a dedicated nonempty prefix, and names
+that your local `secret NAME` command resolves.
+
+```json
+{
+  "sync": {
+    "endpoint": "https://s3.example.invalid",
+    "bucket": "BUCKET_NAME",
+    "prefix": "PREFIX_NAME",
+    "key_id_secret": "ACCESS_ID_SECRET_NAME",
+    "key_secret_secret": "ACCESS_KEY_SECRET_NAME"
+  }
+}
+```
+
+```sh
+offload jobs --remote
+offload pull JOB_ID -C CLONE_DIR
+offload pull JOB_ID -C CLONE_DIR --yes
+offload handoff JOB_ID --to kimi
+```
+
+Use the clone root with the same origin URL and base commit. The second pull
+requires a clean tree. Running snapshots can be pulled with `--yes` once
+their last copy is over 30 minutes old. Host check commands stay local.
+Sync copies notes and eligible changes, skipping logs, ignored paths,
+secret-looking filenames, links, and oversized files. Keep sensitive
+content out of notes and patches.
+
+The endpoint must support path-style SigV4 requests. Nonregional endpoints
+use `us-east-1`. Final copies, remote listing, and pull can prune job objects older than
+30 days through a shared daily marker under the prefix. The marker uses
+conditional PUT, and pruning requires delete permission within that prefix.
