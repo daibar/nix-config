@@ -1,21 +1,24 @@
 # offload: hand one self-contained job to Codex and print its answer. See usage below.
 usage() {
   cat >&2 <<'USAGE'
-usage: offload [-w] [-C DIR] "TASK"     (TASK of - reads it from stdin)
+usage: offload [-w] [-C DIR] [-m MODEL] "TASK"     (TASK of - reads it from stdin)
 
 Runs the task with Codex in DIR (default: here), with no prompts. The answer goes to stdout,
 progress to stderr.
   -w   let it edit files in DIR. Without this it can only read. Either way its commands
        can't use the network, and it can't commit: review the diff yourself.
+  -m   the Codex model to use. Without this, Codex's default. A lighter one stretches the plan's
+       limits on routine jobs.
 USAGE
   exit 2
 }
 
-mode=read-only dir=.
-while getopts wC: opt; do
+mode=read-only dir=. model=
+while getopts wC:m: opt; do
   case "$opt" in
     w) mode=workspace-write ;;
     C) dir="$OPTARG" ;;
+    m) model="$OPTARG" ;;
     *) usage ;;
   esac
 done
@@ -34,5 +37,6 @@ fi
 
 # Sessions are kept in ~/.codex, which is how the dashboard counts Codex usage.
 args=(exec --sandbox "$mode" --cd "$dir")
+if [ -n "$model" ]; then args+=(--model "$model"); fi
 if [ "$1" = - ]; then exec codex "${args[@]}" -; fi
 exec codex "${args[@]}" -- "$1" </dev/null

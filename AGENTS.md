@@ -19,6 +19,6 @@ Home-manager and NixOS config. This repo is **public**: no secrets, private host
 Claude Code and Codex both work in this repo. This file is for both; `CLAUDE.md` only points here.
 
 `offload "task"` hands a self-contained job to Codex and prints the answer. It's read-only unless you
-pass `-w`. Good for a second opinion, a wide search or a mechanical edit. Give it all the context it
-needs, treat the result as unreviewed work, and read the diff before committing. If you are Codex,
-don't call it.
+pass `-w`; `-m MODEL` picks a lighter model for routine jobs. Good for a second opinion, a wide search
+or a mechanical edit. Give it all the context it needs, treat the result as unreviewed work, and read
+the diff before committing. If you are Codex, don't call it.
