@@ -76,6 +76,7 @@ Omit `kimi_projects` to keep Kimi disabled in every project.
 ```json
 {
   "preferred": "codex",
+  "auto_handoff": false,
   "kimi_projects": [],
   "buffers": {
     "codex": {"5h": 80, "weekly": 85, "stop": 95},
@@ -87,13 +88,25 @@ Omit `kimi_projects` to keep Kimi disabled in every project.
 Use `--short` for a Kimi job or handoff when its quota is unknown. The agent
 gets five minutes. `--check` can trigger up to three repair attempts. It
 runs on the host, except for a project that Kimi worked on in this job or the one before a handoff: there it
-runs in Kimi's sandbox. `--handoff` permits one automatic switch at a quota cutoff. Use
-`--yes` on a manual handoff to accept worktree drift shown by the command.
+runs in Kimi's sandbox. Kimi requires the exact listed directory, including
+when a job is handed off. `--handoff` permits one automatic switch at a quota
+cutoff. Set `"auto_handoff": true` to enable it by default and let an implicit
+Codex start fall back to Kimi at the Codex buffer. `--no-handoff` opts out for
+one job. `--to codex` keeps the start on Codex. `offload jobs` shows jobs
+waiting for Codex. Use `--yes` on a manual handoff to accept worktree drift shown by the command.
 State and logs live under `~/.local/state/offload`. Drift checks cover tracked
 and unignored files and the Git index.
 
 Run the offline stand-in tests with
 `python3 -m unittest discover -s tests`.
+
+### Sharing job notes
+
+Add `"notes": {"repo": "/path/to/local/clone", "branch": "job-notes"}` to opt
+in. Use a separate clone with an `origin` and a branch other than its remote
+default. The runner publishes job metadata and up to 8 KB of
+filtered progress in the background. Keep progress to summary prose.
+`offload jobs --notes` lists the newest 20 entries.
 
 ### Moving a job to another machine
 
