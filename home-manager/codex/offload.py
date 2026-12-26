@@ -2,21 +2,30 @@
 import argparse
 import contextlib
 import datetime as dt
+import fnmatch
 import fcntl
 import hashlib
+import hmac
+import http.client
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import selectors
+import socket
 import stat
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 import tomllib
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 
 TOOLS = ("codex", "kimi")
 WINDOWS = {"codex": ("5h", "weekly"), "kimi": ("5h", "weekly", "monthly", "monthly code")}
@@ -423,6 +432,394 @@ def run_check(command, cwd, env, output, deadline, sandboxed=False):
                 terminate(proc)
 
 
+MAX_SYNC = 5_000_000
+JOB_ID = re.compile(r"[0-9a-f]{32}")
+COMPONENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
+PROJECT_ID = re.compile(r"[0-9a-f]{24}")
+COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+SYNC_FILES = ("brief.md", "progress.md", "handoff.md", "changes.patch")
+SECRET_LOOKING = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*api_key*", "*api-key*",
+                  "*private_key*", "*private-key*", "*secret*", "*token*", "credentials*")
+SYNC_NAMES = (*SYNC_FILES, "result.json")
+
+
+def sync_read(path):
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_SYNC:
+            raise ValueError("unsafe file")
+        data = stream.read(MAX_SYNC + 1)
+        if len(data) > MAX_SYNC:
+            raise ValueError("oversized file")
+        return data
+
+
+def private_write(path, data):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        stream.write(data)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def s3_quote(value):
+    return urllib.parse.quote(value, safe="-_.~")
+
+
+def timestamp(value):
+    parsed = dt.datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("missing timezone")
+    return parsed.timestamp()
+
+
+class Sync:
+    def __init__(self, config):
+        fields = ("endpoint", "bucket", "prefix", "key_id_secret", "key_secret_secret")
+        if not isinstance(config, dict) or any(
+            not isinstance(config.get(key), str) or not config[key].strip() for key in fields
+        ):
+            raise Refusal("sync requires an HTTPS endpoint, bucket, nonempty prefix and two secret names")
+        endpoint = urllib.parse.urlsplit(config["endpoint"])
+        prefix = config["prefix"].removesuffix("/")
+        if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+                or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment
+                or not COMPONENT.fullmatch(config["bucket"])
+                or not all(COMPONENT.fullmatch(part) for part in prefix.split("/"))
+                or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", config[key]) for key in fields[3:])):
+            raise Refusal("invalid sync endpoint, bucket, prefix or secret name")
+        self.host = endpoint.netloc.lower()
+        regional = re.fullmatch(r"s3[.-]([a-z]{2}(?:-[a-z0-9]+)+-\d+)\.amazonaws\.com(?:\.cn)?",
+                                endpoint.hostname)
+        self.region = regional[1] if regional else "us-east-1"
+        self.bucket = config["bucket"]
+        self.prefix = prefix + "/"
+        self.names = [config[key] for key in fields[3:]]
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def credentials(self):
+        values = []
+        for name in self.names:
+            value = sp.check_output(["secret", name], stdin=sp.DEVNULL, stderr=sp.DEVNULL,
+                                    timeout=3).strip()
+            if not re.fullmatch(rb"[!-~]{1,256}", value) or b"," in value:
+                raise ValueError("invalid sync credentials")
+            values.append(value)
+        return values
+
+    def request(self, credentials, method, key="", query=None, data=None, *, conditions=None, metadata=False):
+        key_id, secret = credentials
+        uri = "/" + s3_quote(self.bucket) + ("/" + "/".join(map(s3_quote, key.split("/"))) if key else "")
+        query = "&".join(f"{k}={v}" for k, v in sorted(
+            (s3_quote(k), s3_quote(v)) for k, v in (query or {}).items()))
+        date = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        headers = {"host": self.host, "x-amz-content-sha256": sha(data or b""), "x-amz-date": date}
+        headers = dict(sorted((headers | (conditions or {})).items()))
+        signed = ";".join(headers)
+        canonical = "\n".join((method, uri, query, *(f"{k}:{v}" for k, v in headers.items()),
+                               "", signed, headers["x-amz-content-sha256"]))
+        scope = f"{date[:8]}/{self.region}/s3/aws4_request"
+        message = "\n".join(("AWS4-HMAC-SHA256", date, scope, sha(canonical.encode())))
+        signing_key = b"AWS4" + secret
+        for part in scope.split("/"):
+            signing_key = hmac.digest(signing_key, part.encode(), "sha256")
+        signature = hmac.digest(signing_key, message.encode(), "sha256").hex()
+        headers["Authorization"] = (f"AWS4-HMAC-SHA256 Credential={key_id.decode()}/{scope}, "
+                                    f"SignedHeaders={signed}, Signature={signature}")
+        request = urllib.request.Request("https://" + self.host + uri + ("?" + query if query else ""),
+                                         data=data, headers=headers, method=method)
+        with self.opener.open(request, timeout=4) as response:
+            body = response.read(MAX_SYNC + 1)
+            if len(body) > MAX_SYNC:
+                raise ValueError("oversized response")
+            return (body, response.headers) if metadata else body
+
+    def layout(self, key):
+        if key.startswith(self.prefix):
+            parts = key[len(self.prefix):].split("/")
+            if (len(parts) == 3 and PROJECT_ID.fullmatch(parts[0]) and JOB_ID.fullmatch(parts[1])
+                    and parts[2] in SYNC_NAMES):
+                return tuple(parts)
+
+    def objects(self, credentials):
+        query = {"list-type": "2", "prefix": self.prefix}
+        seen = set()
+        while True:
+            body = self.request(credentials, "GET", query=query)
+            if b"<!" in body.replace(b"\x00", b""):
+                raise ValueError("invalid listing")
+            xml = ET.fromstring(body.decode("utf-8"))
+            if xml.tag.split("}")[-1] != "ListBucketResult":
+                raise ValueError("invalid listing")
+            for item in xml.findall("{*}Contents"):
+                key = item.findtext("{*}Key") or ""
+                if self.layout(key):
+                    yield key, timestamp(item.findtext("{*}LastModified"))
+            if xml.findtext("{*}IsTruncated") != "true":
+                return
+            token = xml.findtext("{*}NextContinuationToken")
+            if not token or token in seen:
+                raise ValueError("invalid listing pagination")
+            seen.add(token)
+            query["continuation-token"] = token
+
+    def prune(self, credentials):
+        # Use a shared lease so all machines using this prefix prune at most once a day.
+        marker = self.prefix + ".prune"
+        current = time.time()
+        try:
+            body, headers = self.request(credentials, "GET", marker, metadata=True)
+            if float(body) > current - 86400:
+                return
+            etag = headers.get("ETag")
+            if not etag:
+                raise ValueError("missing pruning marker ETag")
+            condition = {"if-match": etag}
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            condition = {"if-none-match": "*"}
+        try:
+            self.request(credentials, "PUT", marker, data=str(current).encode(), conditions=condition)
+        except urllib.error.HTTPError as error:
+            if error.code in (409, 412):
+                return
+            raise
+        groups = {}
+        for key, modified in self.objects(credentials):
+            groups.setdefault(key.rsplit("/", 1)[0], {})[key] = modified
+        for group in groups.values():
+            if max(group.values()) < current - 30 * 86400:
+                for key in sorted(group, key=lambda key: not key.endswith("/result.json")):
+                    self.request(credentials, "DELETE", key)
+
+    def manifest(self, credentials, key):
+        data = json.loads(self.request(credentials, "GET", key))
+        project, job_id, _ = self.layout(key)
+        if (not isinstance(data, dict) or data.get("id") != job_id or data.get("project") != project
+                or data.get("tool") not in TOOLS or data.get("state") not in ("running", "finished")
+                or not isinstance(data.get("machine"), str) or not 0 < len(data["machine"]) <= 255
+                or not isinstance(data.get("base"), str) or not COMMIT.fullmatch(data["base"])
+                or not isinstance(data.get("remote"), str) or len(data["remote"]) > 4096
+                or clean_remote(data["remote"]) != data["remote"] or not data["remote"]
+                or type(data.get("writable")) is not bool or type(data.get("short")) is not bool
+                or not isinstance(data.get("files"), dict)
+                or any(name not in SYNC_FILES or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                       for name, digest in data["files"].items())):
+            raise ValueError("invalid remote job metadata")
+        return data
+
+
+def clean_remote(remote):
+    """The address without any sign-in, the same for an SSH and an HTTPS clone of one repository."""
+    if "://" in remote:
+        url = urllib.parse.urlsplit(remote)
+        if url.scheme not in ("https", "http", "ssh", "git") or not url.hostname:
+            return ""
+        host = url.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        scheme = url.scheme if url.port else "https"
+        host, path = f"{scheme}://{host}" + (f":{url.port}" if url.port else ""), url.path
+    else:
+        match = re.fullmatch(r"(?:[^@/:\s]+@)?([A-Za-z0-9.-]+):([^?#\s]+)", remote)
+        if not match:
+            return ""
+        host, path = "https://" + match[1].lower(), "/" + match[2].lstrip("/")
+    return host + path.rstrip("/").removesuffix(".git")
+
+
+def origin(root):
+    try:
+        return clean_remote(os.fsdecode(git(root, "config", "--get", "remote.origin.url").rstrip(b"\n")))
+    except (sp.CalledProcessError, ValueError):
+        return ""
+
+
+def safe_path(name):
+    return all(part and part not in (".", "..") and part.lower() != ".git"
+               and "\\" not in part and ":" not in part
+               and not any(fnmatch.fnmatchcase(part.lower(), pattern)
+                           for pattern in SECRET_LOOKING)
+               for part in name.split("/"))
+
+
+def regular_path(root, name):
+    if not safe_path(name):
+        return False
+    path = root
+    parts = name.split("/")
+    for index, part in enumerate(parts):
+        path /= part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return True
+        if index < len(parts) - 1:
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_SYNC:
+            return False
+    return True
+
+
+def ignored_path(root, name):
+    return sp.run(["git", "-C", str(root), "check-ignore", "--no-index", "--", name],
+                  stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode != 1
+
+
+def sync_patch(root, base):
+    tracked = set(diff(root, base, "--name-only", "-z").split(b"\0")) - {b""}
+    new = set(git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")) - {b""}
+    # An index is unnecessary. Literal pathspecs also handle unusual filenames.
+    chunks = bytearray()
+    excluded = False
+    for raw in sorted(tracked | new):
+        name = os.fsdecode(raw)
+        if not regular_path(root, name) or ignored_path(root, name):
+            excluded = True
+            continue
+        if raw in tracked:
+            chunk = git(root, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+                        "--no-renames", "--binary", "--src-prefix=a/", "--dst-prefix=b/",
+                        base, "--", name)
+        else:
+            proc = sp.run(["git", "-C", str(root), "diff", "--no-index", "--no-ext-diff",
+                           "--binary", "--src-prefix=a/", "--dst-prefix=b/", "--", "/dev/null", name],
+                          stdout=sp.PIPE, stderr=sp.DEVNULL, check=False)
+            if proc.returncode != 1:
+                raise ValueError("could not diff new file")
+            chunk = proc.stdout
+        if invalid_patch_headers(chunk) or len(chunks) + len(chunk) > MAX_SYNC:
+            excluded = True
+            continue
+        chunks.extend(chunk)
+    if excluded:
+        say("sync omitted ignored, secret-looking, unsafe or oversized changes")
+    return bytes(chunks)
+
+
+def invalid_patch_headers(patch):
+    return any(line.startswith((b"rename ", b"copy ", b"diff --cc ", b"diff --combined "))
+               or (line.startswith((b"old mode ", b"new mode ", b"new file mode ", b"deleted file mode "))
+                   and line.rsplit(b" ", 1)[-1] not in (b"100644", b"100755"))
+               or (line.startswith(b"index ") and not re.fullmatch(
+                   rb"index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?", line))
+               for line in patch.split(b"\n"))
+
+
+def inspect_patch(root, patch, path):
+    if not patch:
+        return []
+    if invalid_patch_headers(patch) or not patch.startswith(b"diff --git "):
+        raise Refusal("unsafe remote patch")
+    try:
+        stats = git(root, "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true", "apply", "--numstat", "-z", "--", str(path))
+        names = [record.split(b"\t", 2)[2] for record in stats.rstrip(b"\0").split(b"\0")]
+    except (sp.CalledProcessError, IndexError):
+        raise Refusal("invalid remote patch") from None
+    if not all(regular_path(root, os.fsdecode(name)) and not ignored_path(root, os.fsdecode(name))
+               for name in names):
+        raise Refusal("unsafe remote patch path")
+    return names
+
+
+SYNC_ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, ET.ParseError,
+               sp.SubprocessError, http.client.HTTPException, RecursionError)
+
+
+class JobSync:
+    def __init__(self, sync, job, root, result):
+        self.sync, self.job, self.root = sync, job, root
+        self.result = result
+        self.remote = origin(root)
+        self.worker = None
+        self.previous = None
+        self.next_poll = 0
+        self.stop = threading.Event()
+
+    def publish(self, final):
+        try:
+            progress = self.read("notes/progress.md")
+            digest = sha(progress) if progress is not None else None
+            if not final and self.previous == (digest,):
+                return
+            base = self.result["base"]
+            remote = self.remote
+            if not base or not remote:
+                raise ValueError("sync requires an origin and a base commit")
+            project = sha(remote.encode())[:24]
+            prefix = f"{self.sync.prefix}{project}/{self.job.name}/"
+            files = {"changes.patch": sync_patch(self.root, base)}
+            for name in SYNC_FILES[:-1]:
+                data = progress if name == "progress.md" else self.read(name)
+                if data is not None:
+                    files[name] = data
+            metadata = {key: self.result.get(key) for key in ("tool", "writable", "short", "start")}
+            if final:
+                metadata.update({key: self.result.get(key) for key in ("end", "exit_code", "stop_reason")})
+            metadata.update(id=self.job.name, project=project, machine=socket.gethostname(),
+                            base=base, remote=remote, state="finished" if final else "running",
+                            files={name: sha(data) for name, data in files.items()})
+            credentials = self.sync.credentials()
+            for name, data in files.items():
+                if self.stop.is_set():
+                    return
+                self.sync.request(credentials, "PUT", prefix + name, data=data)
+            if not self.stop.is_set():
+                self.sync.request(credentials, "PUT", prefix + "result.json",
+                                  data=json.dumps(metadata).encode())
+                self.previous = (digest,)
+        except SYNC_ERRORS:
+            say("job sync failed" + ("" if final else "; will retry at the next poll"))
+            return
+        if final and not self.stop.is_set():
+            try:
+                self.sync.prune(credentials)
+            except SYNC_ERRORS:
+                say("could not prune remote jobs")
+
+    def poll(self):
+        current = time.monotonic()
+        if current < self.next_poll:
+            return
+        if self.worker is None or not self.worker.is_alive():
+            self.next_poll = current + POLL
+            self.worker = threading.Thread(target=self.publish, args=(False,), daemon=True)
+            self.worker.start()
+
+    def finish(self):
+        # Leave the agent/check loop independent of storage latency. Bound exit wait.
+        deadline = time.monotonic() + 8
+        if self.worker is not None:
+            self.worker.join(timeout=4)
+            if self.worker.is_alive():
+                self.stop.set()
+                say("job sync timed out before final copy")
+                return
+        self.worker = threading.Thread(target=self.publish, args=(True,), daemon=True)
+        self.worker.start()
+        self.worker.join(timeout=max(0, deadline - time.monotonic()))
+        if self.worker.is_alive():
+            self.stop.set()
+            say("final job sync or pruning timed out")
+
+    def read(self, name):
+        try:
+            return sync_read(self.job / name)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            say("sync omitted an unsafe or oversized job note")
+            return None
+
+
 class Offload:
     def __init__(self):
         self.home = Path.home().resolve()
@@ -432,6 +829,7 @@ class Offload:
             raise Refusal("offload state must be a private directory")
         path = self.home / ".config/offload/config.json"
         self.config = load(path) if path.exists() else {}
+        self.sync = Sync(self.config["sync"]) if "sync" in self.config else None
         self.env = env_for_job()
         self.buffers = {tool: DEFAULT | self.config.get("buffers", {}).get(tool, {}) for tool in TOOLS}
         for tool in TOOLS:
@@ -530,6 +928,8 @@ class Offload:
         prompt = (note + " Record what is done, what you decided and why, what is left, and how to check.\n"
                   "The host runs any requested check separately. Use its exit status when given.\n\n" + task)
 
+        sync_job = JobSync(self.sync, job, root, result) if self.sync else None
+
         def limits():
             readings = self.quota(tool)
             if blocked(readings, self.buffers[tool], running=True):
@@ -541,10 +941,15 @@ class Offload:
                     return "Kimi usage unknown after five minutes"
             return None
 
+        def poll():
+            if sync_job:
+                sync_job.poll()
+            return limits()
+
         code, stop = 1, "runner failed"
         try:
             for attempt in range(4):
-                code, reason = run_agent(args, prompt, cwd, self.env, job, result, limits, deadline)
+                code, reason = run_agent(args, prompt, cwd, self.env, job, result, poll, deadline)
                 stop = reason or ("completed" if code == 0 else "agent failed")
                 if not opts.check:
                     break
@@ -570,6 +975,8 @@ class Offload:
             save(job / "ending.json", snapshot(root))
             result.update(end=now(), stop_reason=stop, exit_code=code)
             save(job / "result.json", result)
+            if sync_job:
+                sync_job.finish()
         if stop == "usage limit reached":
             target = other(tool)
             say(f"offload handoff {job.name} --to {target}")
@@ -588,8 +995,10 @@ class Offload:
             raise Refusal("unknown job ID")
         result = load(job / "result.json")
         root, cwd = Path(result["root"]), Path(result["cwd"])
-        with contextlib.nullcontext() if locked else lock(self.state, root):
+        with (contextlib.nullcontext() if locked else lock(self.state, root)), lock(self.state, job):
             result = load(job / "result.json")
+            if result.get("applied") is False:
+                raise Refusal("apply this job with offload pull --yes before handoff")
             if not result["end"]:
                 raise Refusal("the first job is still running or has no recorded end")
             if result["tool"] == target:
@@ -616,6 +1025,8 @@ class Offload:
             check = result["check"]
             check_text = f"Exit {check['exit_code']}\n\n{read_notes(job / check['output'])}" if check else "(none)"
             brief = (job / "brief.md").read_text(errors="surrogateescape")
+            previous_handoff = read_notes(job / "handoff.md") if result.get("imported_from") else ""
+            context = f"\n# Prior handoff\n\n{previous_handoff}\n" if previous_handoff else ""
             task = (f"# Original brief\n\n{brief}\n\n# Progress\n\n"
                     f"{read_notes(job / 'notes/progress.md')}\n\n# Changes\n\n"
                     f"Base: {result['base']}\n\nTracked changes since base:\n{tracked_names}\n{stats}\n"
@@ -628,6 +1039,140 @@ class Offload:
                                       model=None, check=result["check_command"], handoff=False,
                                       sandboxed_check=result["sandboxed_check"])
             return self.start(opts, cwd, root, brief, task, job_id)
+
+    def remote(self):
+        if self.sync is None:
+            raise Refusal("job sync is disabled")
+        return self.sync
+
+    def remote_jobs(self):
+        sync = self.remote()
+        try:
+            credentials = sync.credentials()
+            jobs = []
+            for key, modified in sync.objects(credentials):
+                if key.endswith("/result.json"):
+                    try:
+                        jobs.append((modified, sync.manifest(credentials, key)))
+                    except SYNC_ERRORS:
+                        say("skipped unreadable remote job")
+            for modified, data in sorted(jobs, key=lambda item: item[0], reverse=True):
+                date = dt.datetime.fromtimestamp(modified, dt.timezone.utc).isoformat(timespec="seconds")
+                print(data["id"], data["project"], json.dumps(data["machine"]),
+                      data["tool"], data["state"], date)
+            self.prune_remote(credentials)
+        except SYNC_ERRORS:
+            raise Refusal("could not list remote jobs") from None
+
+    def prune_remote(self, credentials):
+        try:
+            self.sync.prune(credentials)
+        except SYNC_ERRORS:
+            say("could not prune remote jobs")
+
+    def pull(self, job_id, directory, yes):
+        if not JOB_ID.fullmatch(job_id):
+            raise Refusal("invalid job ID")
+        sync = self.remote()
+        cwd = Path(directory).resolve(strict=True)
+        root = folder(cwd)
+        job = self.state / job_id
+        with lock(self.state, root), lock(self.state, job):
+            try:
+                credentials = sync.credentials()
+                matches = [(key, modified) for key, modified in sync.objects(credentials)
+                           if sync.layout(key)[1:] == (job_id, "result.json")]
+                if len(matches) != 1:
+                    raise Refusal("remote job ID is missing or ambiguous")
+                key, modified = matches[0]
+                data = sync.manifest(credentials, key)
+                if data["state"] == "running":
+                    if modified >= time.time() - 1800:
+                        raise Refusal("remote job is still running")
+                    if not yes:
+                        raise Refusal("remote job is stale but still marked running. Use --yes to continue")
+                remote, base = origin(root), data["base"]
+                if (cwd != root or not cwd.is_dir() or not remote or remote != data["remote"]
+                        or sha(remote.encode())[:24] != data["project"]):
+                    raise Refusal("working folder must be a clone of the job's origin")
+                try:
+                    git(root, "cat-file", "-e", base + "^{commit}")
+                except sp.CalledProcessError:
+                    raise Refusal("working folder does not have the job's base commit") from None
+                if os.path.lexists(job):
+                    if (job.is_symlink() or not job.is_dir() or job.stat().st_mode & 0o077
+                            or not (job / "notes").is_dir() or (job / "notes").is_symlink()):
+                        raise Refusal("job ID is already present in the local store")
+                    existing = json.loads(sync_read(job / "result.json"))
+                    if existing.get("imported_from") != remote or existing.get("root") != str(root):
+                        raise Refusal("job ID is already present in the local store")
+                    if existing.get("applied") and not yes:
+                        raise Refusal("job is already available for local handoff")
+                files = {}
+                prefix = key.rsplit("/", 1)[0] + "/"
+                for name, digest in data["files"].items():
+                    content = sync.request(credentials, "GET", prefix + name)
+                    if sha(content) != digest:
+                        raise Refusal("remote job changed during download. Try again")
+                    files[name] = content
+                if "changes.patch" not in files:
+                    raise Refusal("remote job is missing its patch")
+                fresh = sync.manifest(credentials, key)
+                if fresh != data:
+                    raise Refusal("remote job changed during download. Try again")
+            except SYNC_ERRORS:
+                raise Refusal("could not fetch or validate remote job") from None
+
+            with tempfile.TemporaryDirectory(dir=self.state) as temporary:
+                staging = Path(temporary)
+                patch = files["changes.patch"]
+                path = staging / "changes.patch"
+                private_write(path, patch)
+                names = inspect_patch(root, patch, path)
+                print("Changed files:\n" + (listed_paths(b"\0".join(names)) or "(none)"), flush=True)
+                before = snapshot(root)
+                applied = not patch
+                if yes:
+                    if git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                           "--ignore-submodules=none"):
+                        raise Refusal("working tree must be clean to apply the remote patch")
+                    if patch:
+                        try:
+                            git(root, "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true", "apply", "--check", "--", str(path))
+                            git(root, "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true", "apply", "--", str(path))
+                        except sp.CalledProcessError:
+                            raise Refusal("remote patch failed to apply cleanly") from None
+                        applied = True
+                incoming = staging / "job"
+                incoming.mkdir(mode=0o700)
+                (incoming / "notes").mkdir(mode=0o700)
+                for name in SYNC_FILES:
+                    if name in files or name == "brief.md":
+                        private_write(incoming / name, files.get(name, b""))
+                private_write(incoming / "notes/progress.md", files.get("progress.md", b""))
+                result = dict(tool=data["tool"], writable=data["writable"], short=data["short"],
+                              start=dt.datetime.fromtimestamp(modified, dt.timezone.utc).isoformat(),
+                              end=now(), stop_reason="imported " + data["state"] + " snapshot",
+                              base=base, cwd=str(cwd), root=str(root), check=None, check_command=None,
+                              sandboxed_check=data["tool"] == "kimi", imported_from=remote, applied=applied)
+                save(incoming / "starting.json", before)
+                save(incoming / "ending.json", snapshot(root) if applied else before)
+                save(incoming / "result.json", result)
+                if job.exists():
+                    for path in incoming.iterdir():
+                        if path.name not in ("notes", "result.json"):
+                            os.replace(path, job / path.name)
+                    for name in ("progress.md", "handoff.md"):
+                        if name not in files:
+                            (job / name).unlink(missing_ok=True)
+                    os.replace(incoming / "notes/progress.md", job / "notes/progress.md")
+                    os.replace(incoming / "result.json", job / "result.json")
+                else:
+                    incoming.rename(job)
+            if not applied:
+                say("run pull with --yes to apply the patch before handoff")
+            self.prune_remote(credentials)
+
 
     def jobs(self):
         jobs = [(path.parent.name, load(path)) for path in self.state.glob("*/result.json")
@@ -652,6 +1197,17 @@ def main(argv):
         parser.add_argument("--short", action="store_true", help="limit the continuation to five minutes")
         opts = parser.parse_args(argv[1:])
         return Offload().handoff(opts.id, opts.to, opts.yes, short=opts.short)
+    if argv[:1] == ["pull"]:
+        parser.prog = "offload pull"
+        parser.add_argument("id")
+        parser.add_argument("-C", dest="directory", default=".")
+        parser.add_argument("--yes", action="store_true")
+        opts = parser.parse_args(argv[1:])
+        Offload().pull(opts.id, opts.directory, opts.yes)
+        return 0
+    if argv == ["jobs", "--remote"]:
+        Offload().remote_jobs()
+        return 0
     if argv == ["jobs"]:
         Offload().jobs()
         return 0
