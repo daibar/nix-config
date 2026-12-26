@@ -1,16 +1,19 @@
 """Run Kimi Code in a bubblewrap sandbox, because it has none of its own.
 
 It can write to the current project (the git root, else this folder) and to its own ~/.kimi-code. The project's
-.git is read-only, so it can't commit. The rest of the home folder isn't there at all, so no keys or tokens.
+.git is read-only, so it can't commit. Temporary files go to one scratch folder, emptied on exit. The rest of the home folder isn't there at all, so no keys or tokens.
 The only network is a proxy to Kimi's own servers; the commands it runs can't reach anything else.
 
-Usage: sandbox.py REAL_KIMI [kimi arguments...]
+Usage: sandbox.py REAL_KIMI [--offload-job ID [--offload-read-only]] [kimi arguments...]
+       sandbox.py REAL_KIMI --offload-check COMMAND    (a shell command in the same sandbox, without Kimi)
 """
 import os
 import pathlib
+import re
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,7 @@ import threading
 HOSTS = {"api.kimi.ai", "auth.kimi.ai", "api.kimi.com", "auth.kimi.com"}
 KEEP = ("TERM", "COLORTERM", "LANG", "TZ", "USER", "NO_COLOR")
 NOT_PROJECTS = (".ssh", ".config", ".local", ".claude", ".codex", ".kimi-code", ".gnupg", ".aws", ".nix-profile")
+SCRATCH = "/tmp/kimi-scratch-emptied-on-exit"
 SOCKET, INSIDE, PORT = "/run/kimi-proxy", "/run/kimi-sandbox.py", 18999
 
 
@@ -56,7 +60,21 @@ def git_folders(root):
     return found
 
 
-def command(real, args, root, home, env, proxy, new_session):
+def offload_notes(home, job):
+    """Accept only an owned, private notes directory under the fixed state path."""
+    if not re.fullmatch(r"[0-9a-f]{32}", job):
+        raise ValueError("invalid offload job ID")
+    notes = pathlib.Path(home).resolve() / ".local/state/offload" / job / "notes"
+    if notes.resolve() != notes:
+        raise ValueError("offload notes path contains a symlink")
+    for directory in (notes.parent.parent, notes.parent, notes):
+        info = directory.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("offload notes must be private")
+    return notes
+
+
+def command(real, args, root, home, env, proxy, new_session, notes=None, read_only=False):
     """The bwrap command line."""
     state = pathlib.Path(home) / ".kimi-code"
     c = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--clearenv", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"]
@@ -65,23 +83,27 @@ def command(real, args, root, home, env, proxy, new_session):
             c += ["--symlink", os.readlink(d), d]
         elif os.path.isdir(d):
             c += ["--ro-bind", d, d]
-    c += ["--ro-bind-try", "/nix/store", "/nix/store", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
+    c += ["--ro-bind-try", "/nix/store", "/nix/store", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", SCRATCH, "--tmpfs", "/run",
           "--tmpfs", str(home), "--bind", str(state), str(state)]
     if (state / "bin").is_dir():
         c += ["--ro-bind", str(state / "bin"), str(state / "bin")]
     profile = pathlib.Path(home) / ".nix-profile"
     if profile.exists():
         c += ["--symlink", str(profile.resolve()), str(profile)]
-    c += ["--bind", str(root), str(root)]
+    c += ["--ro-bind" if read_only else "--bind", str(root), str(root)]
+    if notes is not None:
+        c += ["--bind", str(notes), "/run/offload"]
     for g in git_folders(root):
         c += ["--ro-bind", str(g), str(g)]
     c += ["--ro-bind", proxy, SOCKET, "--ro-bind", os.path.abspath(__file__), INSIDE]
     # Outside the project a write must fail, not land in a scratch folder that vanishes with the sandbox.
-    c += ["--remount-ro", str(home), "--remount-ro", "/run", "--remount-ro", "/"]
+    c += ["--remount-ro", str(home), "--remount-ro", "/run", "--remount-ro", "/tmp", "--remount-ro", "/"]
     url = f"http://127.0.0.1:{PORT}"
     keep = {k: v for k, v in env.items() if k in KEEP or k.startswith("LC_")}
     keep |= {"HOME": str(home), "PATH": f"{profile}/bin:/usr/local/bin:/usr/bin:/bin", "HTTPS_PROXY": url, "https_proxy": url,
-             "KIMI_CODE_NO_AUTO_UPDATE": "1", "KIMI_DISABLE_TELEMETRY": "1"}
+             "TMPDIR": SCRATCH, "TMP": SCRATCH, "TEMP": SCRATCH, "XDG_CACHE_HOME": SCRATCH + "/cache", "KIMI_CODE_NO_AUTO_UPDATE": "1", "KIMI_DISABLE_TELEMETRY": "1"}
+    if notes is not None:
+        keep["OFFLOAD_ACTIVE"] = "1"
     for k, v in keep.items():
         c += ["--setenv", k, v]
     if new_session:
@@ -155,6 +177,20 @@ def main(argv):
         serve(listener, to_proxy)
         return run(argv[1:])
     real, *args = argv
+    job = None
+    read_only = False
+    if args[:1] == ["--offload-job"]:
+        if len(args) < 3:
+            print("kimi: expected an offload job ID and Kimi arguments", file=sys.stderr)
+            return 2
+        job, args = args[1], args[2:]
+        if args[:1] == ["--offload-read-only"]:
+            read_only, args = True, args[1:]
+    if args[:1] == ["--offload-check"]:  # what Kimi wrote must not run outside the sandbox either
+        if len(args) != 2:
+            print("kimi: expected one check command", file=sys.stderr)
+            return 2
+        real, args = "/bin/sh", ["-c", args[1]]
     home = os.path.expanduser("~")
     os.makedirs(f"{home}/.kimi-code", mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kimi-") as tmp:
@@ -163,6 +199,7 @@ def main(argv):
             os.chdir(f"{tmp}/empty")
         try:
             root = project(os.getcwd(), home)
+            notes = offload_notes(home, job) if job is not None else None
             listener = socket.socket(socket.AF_UNIX)
             listener.bind(f"{tmp}/proxy")
             listener.listen(64)
@@ -171,8 +208,8 @@ def main(argv):
                 safe = pathlib.Path("/proc/sys/dev/tty/legacy_tiocsti").read_text().strip() == "0"
             except OSError:
                 safe = False
-            return run(command(real, args, root, home, os.environ, f"{tmp}/proxy", not safe))
-        except ValueError as e:
+            return run(command(real, args, root, home, os.environ, f"{tmp}/proxy", not safe, notes, read_only))
+        except (OSError, ValueError) as e:
             print(f"kimi: {e}", file=sys.stderr)
             return 2
 
