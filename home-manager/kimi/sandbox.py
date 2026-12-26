@@ -186,7 +186,8 @@ def main(argv):
         job, args = args[1], args[2:]
         if args[:1] == ["--offload-read-only"]:
             read_only, args = True, args[1:]
-    if args[:1] == ["--offload-check"]:  # what Kimi wrote must not run outside the sandbox either
+    check = args[:1] == ["--offload-check"]
+    if check:  # what Kimi wrote must not run outside the sandbox either
         if len(args) != 2:
             print("kimi: expected one check command", file=sys.stderr)
             return 2
@@ -198,7 +199,10 @@ def main(argv):
             os.mkdir(f"{tmp}/empty")
             os.chdir(f"{tmp}/empty")
         try:
-            root = project(os.getcwd(), home)
+            cwd = pathlib.Path.cwd()
+            root = project(cwd, home)
+            if (job is not None or check) and os.environ.get("OFFLOAD_ACTIVE") and (str(root) != os.environ.get("OFFLOAD_PROJECT") or cwd != root):
+                raise ValueError("offload requires the exact approved project folder")
             notes = offload_notes(home, job) if job is not None else None
             listener = socket.socket(socket.AF_UNIX)
             listener.bind(f"{tmp}/proxy")

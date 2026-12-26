@@ -1,5 +1,6 @@
 """Offline integration tests using stand-ins for both agents and bubblewrap."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib.util
 import io
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import tempfile
 import time
 import unittest
@@ -258,6 +260,176 @@ class Jobs(unittest.TestCase):
         self.assertEqual(len(list(self.app.state.glob("*/result.json"))), 2)
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.project / "worker").read_text()), 0)
+
+    def test_auto_start_fallback_waiting_and_exact_folders(self):
+        self.app.auto_handoff = True
+        opts = self.opts(None, handoff=None)
+        full = self.good | {"codex": self.good["codex"] | {"5h": (80, "tomorrow")}}
+        subfolder = self.project / "subfolder"
+        subfolder.mkdir()
+        self.git(self.project, "commit", "--allow-empty", "-m", "base")
+        worktree = self.path / "worktree"
+        self.git(self.project, "worktree", "add", "--detach", str(worktree))
+        with patch.object(self.app, "quota", side_effect=full.get):
+            for cwd, root, options in ((subfolder, self.project, opts), (worktree, worktree, opts),
+                                       (self.project, self.project, self.opts("codex", handoff=None)),
+                                       (self.project, self.project, self.opts(None, handoff=False))):
+                with self.subTest(cwd=cwd, options=options):
+                    with self.assertRaises(offload.Refusal) as refused:
+                        self.app.start(options, cwd, root, "test brief", "test brief")
+                    self.assertEqual(refused.exception.code, 75)
+            self.assertEqual(self.start(opts), 0)
+        self.assertEqual(len([p for p in self.app.state.glob("*/result.json")
+                              if offload.load(p)["tool"] == "kimi"]), 1)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.app.jobs()
+        self.assertEqual(output.getvalue().count("waiting for codex"), 2)
+        with self.assertRaises(SystemExit) as invalid:
+            offload.main(["--handoff", "--no-handoff", "test brief"])
+        self.assertEqual(invalid.exception.code, 2)
+        config = self.home / ".config/offload/config.json"
+        config.write_text(json.dumps({"auto_handoff": 1}))
+        with self.assertRaisesRegex(offload.Refusal, "boolean"):
+            offload.Offload()
+
+    def test_auto_cutoff_refused_or_switched_once(self):
+        self.app.auto_handoff = True
+        opts = self.opts("codex", handoff=None)
+
+        def quota(tool):
+            if (self.project / "worker").exists() or tool == "kimi":
+                return self.good[tool] | {"5h": (95, "tomorrow")}
+            return self.good[tool]
+
+        with patch.object(self.app, "quota", side_effect=quota), patch.object(offload, "POLL", 0.05):
+            self.app.config["kimi_projects"] = []
+            self.assertEqual(self.start(opts, "test brief: wait for cutoff"), 75)
+            first = self.latest("codex")
+            self.assertEqual(offload.load(first / "result.json")["waiting_for"], "codex")
+            self.assertEqual(len(list(self.app.state.glob("*/result.json"))), 1)
+        self.app.config["kimi_projects"] = [str(self.project)]
+        full = self.good | {"codex": self.good["codex"] | {"5h": (80, "tomorrow")}}
+        with patch.object(self.app, "quota", side_effect=full.get), patch.object(
+                offload, "run_agent", return_value=(75, "usage limit reached")) as launch:
+            self.assertEqual(self.start(self.opts(None, handoff=None)), 75)
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(launch.call_args.args[0][0], "kimi")
+
+    def git(self, repo, *args):
+        return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=test",
+                                        "-c", "user.email=test", *args], stderr=subprocess.PIPE)
+
+    def notes_repo(self):
+        remote = self.path / "remote.git"
+        self.git(self.path, "init", "--bare", "--initial-branch=main", str(remote))
+        clone = self.path / "clone"
+        self.git(self.path, "clone", str(remote), str(clone))
+        (clone / "tracked").write_text("initial")
+        self.git(clone, "add", "tracked")
+        self.git(clone, "commit", "-m", "initial")
+        self.git(clone, "push", "origin", "main")
+        (clone / "tracked").write_text("staged")
+        self.git(clone, "add", "tracked")
+        (clone / "tracked").write_text("unstaged")
+        return clone, remote, offload.SharedNotes({"repo": str(clone), "branch": "job-notes"})
+
+    def test_shared_notes_concurrent_push_and_default_branch(self):
+        clone, remote, notes = self.notes_repo()
+        before = [(clone / name).read_bytes() for name in (".git/HEAD", ".git/index", "tracked")]
+        barrier = threading.Barrier(2)
+        command = notes.command
+        pushes = []
+        push_lock = threading.Lock()
+
+        def race(directory, env, deadline, *args, **kwargs):
+            if args[0] == "push":
+                with push_lock:
+                    pushes.append(args)
+                    first_attempt = len(pushes) <= 2
+                if first_attempt:
+                    barrier.wait(timeout=5)
+            return command(directory, env, deadline, *args, **kwargs)
+
+        with patch.object(notes, "command", side_effect=race), ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(notes.publish, {f"jobs/2026-01-01-{i:08x}.md": f"entry {i}".encode()},
+                                time.monotonic() + 15) for i in range(2)]
+            for job in jobs:
+                job.result()
+        self.assertEqual(len(pushes), 3)
+        self.assertEqual(len(self.git(remote, "ls-tree", "-r", "--name-only", "job-notes").splitlines()), 2)
+        self.assertEqual(before, [(clone / name).read_bytes() for name in (".git/HEAD", ".git/index", "tracked")])
+        notes.ref = "refs/heads/main"
+        with self.assertRaisesRegex(ValueError, "default"):
+            notes.publish({}, time.monotonic() + 5)
+
+    def test_shared_notes_lifecycle_and_privacy(self):
+        clone, remote, notes = self.notes_repo()
+        self.app.notes = notes
+
+        def launch(args, prompt, cwd, env, job, result, poll, deadline):
+            (job / "notes/progress.md").write_text(
+                "A long but harmless summary.\n" * 400
+                + "Safe decision.\npassword = sample\ncontact user@example.invalid\n"
+                "Read ~/private-file\nInspect sample.pem\n```\nraw command output\n```\n"
+                "test brief\nDone.\n")
+            return (75, "usage limit reached") if result["tool"] == "codex" else (0, None)
+
+        with patch.object(
+                self.app, "quota", side_effect=self.good.get), patch.object(offload, "run_agent", side_effect=launch):
+            self.assertEqual(self.start(self.opts(handoff=True)), 0)
+        names = self.git(remote, "ls-tree", "-r", "--name-only", "job-notes").decode().splitlines()
+        self.assertEqual(len(names), 2)
+        pages = [self.git(remote, "show", f"job-notes:{name}").decode() for name in names]
+        self.assertTrue(any("State: handed off" in page for page in pages))
+        self.assertTrue(any(f"Parent job: {self.latest('codex').name}" in page for page in pages))
+        for page in pages:
+            tail = page.split("## Progress\n\n")[1].strip()
+            self.assertLessEqual(len(tail.encode()), 8192)
+            self.assertIn("Safe decision.", tail)
+            self.assertIn("Done.", tail)
+            for private in ("password", "example.invalid", "private-file", "sample.pem",
+                            "raw command output", "test brief", str(self.path)):
+                self.assertNotIn(private, page)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            notes.list()
+        self.assertEqual(output.getvalue().count("# Offload job"), 2)
+
+    def test_shared_notes_cli_shows_newest_twenty(self):
+        clone, _, notes = self.notes_repo()
+        pages = {f"jobs/2026-01-01-{i:08x}.md": f"Start: 2026-01-01T00:00:{i:02d}Z\nEntry {i:02d}".encode()
+                 for i in range(22)}
+        notes.publish(pages, time.monotonic() + 10)
+        config = self.home / ".config/offload/config.json"
+        config.write_text(json.dumps({"notes": {"repo": str(clone), "branch": "job-notes"}}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(offload.main(["jobs", "--notes"]), 0)
+        entries = [line for line in output.getvalue().splitlines() if line.startswith("Entry ")]
+        self.assertEqual(entries, [f"Entry {i:02d}" for i in range(21, 1, -1)])
+
+    def test_shared_notes_failed_or_hung_git_keeps_exit_code(self):
+        _, _, notes = self.notes_repo()
+        self.app.notes = notes
+        self.executable("git", "import time\ntime.sleep(60)\n")
+        original = notes.command
+
+        def quick(directory, env, deadline, *args, **kwargs):
+            return original(directory, env, min(deadline, time.monotonic() + 0.1), *args, **kwargs)
+
+        # Only notes Git fails. The job's ordinary Git calls and agent are stand-ins.
+        path = os.environ["PATH"].split(os.pathsep, 1)[1]
+        def project_git(root, *args):
+            return subprocess.check_output(["git", "-C", str(root), *args],
+                                           env={**os.environ, "PATH": path}, stderr=subprocess.DEVNULL)
+
+        with patch.object(offload, "git", side_effect=project_git), patch.object(notes, "command", side_effect=quick), patch.object(self.app, "quota", side_effect=self.good.get):
+            started = time.monotonic()
+            self.assertEqual(self.start(self.opts()), 0)
+            self.assertLess(time.monotonic() - started, 5)
+            self.executable("git", "raise SystemExit(1)\n")
+            self.assertEqual(self.start(self.opts()), 0)
 
     def test_bwrap_arguments_and_narrow_mount(self):
         job_id = "b" * 32

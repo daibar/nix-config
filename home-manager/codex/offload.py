@@ -47,7 +47,7 @@ def say(message):
 
 
 def now():
-    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")
 
 
 def load(path):
@@ -820,6 +820,154 @@ class JobSync:
             return None
 
 
+NOTE_NAME = re.compile(r"jobs/\d{4}-\d{2}-\d{2}-[0-9a-f]{8}\.md")
+PRIVATE_NOTE = re.compile(
+    r"@|(?<![\w/])~?[/\\]|[A-Za-z]:[\\/]|"
+    r"\b(?:secret|password|passwd|credential|bearer|token|api[ _-]?key|private[ _-]?key)\b|"
+    r"-----BEGIN|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b[A-Za-z0-9+/=_-]{32,}\b", re.I)
+
+
+def note_tail(job):
+    try:
+        data = sync_read(job / "notes/progress.md")
+    except (OSError, ValueError):
+        return ""
+    brief = set()
+    with contextlib.suppress(OSError, ValueError):
+        brief = {line.strip() for line in sync_read(job / "brief.md").decode(errors="replace").splitlines()
+                 if line.strip()}
+    lines = []
+    block = False
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            block = not block
+        elif (not block and line.strip() not in brief and not line.startswith((" ", "\t", "+", "-", ">", "$"))
+              and not PRIVATE_NOTE.search(line)
+              and not any(fnmatch.fnmatchcase(word.lower(), pattern)
+                          for word in re.findall(r"[.\w-]+", line) for pattern in SECRET_LOOKING)
+              and not re.search(r"\b(?:diff --git|command output|stdout|stderr|traceback)\b", line, re.I)):
+            lines.append(line)
+    data = "\n".join(lines).encode()
+    tail = data[-8191:]
+    if len(data) > len(tail) and data[-8192:-8191] != b"\n":
+        tail = tail.partition(b"\n")[2]
+    return tail.decode("utf-8", errors="ignore")
+
+
+class SharedNotes:
+    def __init__(self, config):
+        if (not isinstance(config, dict) or not isinstance(config.get("repo"), str)
+                or not config["repo"] or not isinstance(config.get("branch"), str)
+                or not COMPONENT.fullmatch(config["branch"])
+                or config["branch"].endswith((".", ".lock")) or ".." in config["branch"]):
+            raise Refusal("notes requires a local clone and a valid branch")
+        self.repo = Path(config["repo"]).expanduser().resolve()
+        self.ref = "refs/heads/" + config["branch"]
+
+    def command(self, directory, env, deadline, *args, data=None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        cmd = ["git", "-C", str(directory), "-c", "core.hooksPath=/dev/null", *args]
+        with sp.Popen(cmd, env=env, stdin=sp.PIPE if data is not None else sp.DEVNULL,
+                      stdout=sp.PIPE, stderr=sp.DEVNULL, start_new_session=True) as proc:
+            try:
+                output, _ = proc.communicate(data, timeout=remaining)
+            except sp.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+            if proc.returncode:
+                raise sp.CalledProcessError(proc.returncode, cmd)
+            return output
+
+    def remote(self, git, temp):
+        url = os.fsdecode(git(self.repo, "remote", "get-url", "origin").rstrip(b"\n"))
+        if not urllib.parse.urlsplit(url).scheme and ":" not in url:
+            url = str((self.repo / url).resolve())
+        remote = git(temp, "ls-remote", "--symref", "--", url, "HEAD", self.ref)
+        default = next((line[5:].split(b"\t")[0] for line in remote.splitlines()
+                        if line.startswith(b"ref: ") and line.endswith(b"\tHEAD")), None)
+        if default is None or default == self.ref.encode():
+            raise ValueError("notes branch must differ from the remote default")
+        return url
+
+    def session(self, temp, deadline):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_INDEX_FILE=str(temp / "index"), GIT_TERMINAL_PROMPT="0",
+                   GIT_ASKPASS="/bin/false", SSH_ASKPASS="/bin/false", GCM_INTERACTIVE="never",
+                   GIT_SSH_COMMAND="ssh -oBatchMode=yes",
+                   GIT_AUTHOR_NAME="offload", GIT_COMMITTER_NAME="offload",
+                   GIT_AUTHOR_EMAIL="offload", GIT_COMMITTER_EMAIL="offload")
+
+        def git(directory, *args, data=None):
+            return self.command(directory, env, deadline, *args, data=data)
+
+        git(temp, "init", "--bare", "-q")
+        return git
+
+    def fetch(self, git, temp, url):
+        if not git(temp, "ls-remote", "--refs", "--", url, self.ref):
+            return b""
+        git(temp, "fetch", "--no-tags", "--", url, self.ref)
+        return git(temp, "rev-parse", "FETCH_HEAD").strip()
+
+    def publish(self, pages, deadline):
+        with tempfile.TemporaryDirectory(prefix="offload-notes-") as directory:
+            temp = Path(directory)
+            git = self.session(temp, deadline)
+            for attempt in range(4):
+                url = self.remote(git, temp)
+                base = self.fetch(git, temp, url)
+                git(temp, "read-tree", os.fsdecode(base) if base else "--empty")
+                for name, page in pages.items():
+                    blob = git(temp, "hash-object", "-w", "--stdin", data=page).strip()
+                    git(temp, "update-index", "--add", "--cacheinfo", f"100644,{os.fsdecode(blob)},{name}")
+                tree = os.fsdecode(git(temp, "write-tree").strip())
+                parents = ["-p", os.fsdecode(base)] if base else []
+                commit = os.fsdecode(git(temp, "commit-tree", tree, *parents, "-m", "Update job notes").strip())
+                try:
+                    git(temp, "push", "--", url, f"{commit}:{self.ref}")
+                    return
+                except sp.CalledProcessError:
+                    if attempt == 3:
+                        raise
+
+    def list(self):
+        deadline = time.monotonic() + 20
+        with tempfile.TemporaryDirectory(prefix="offload-notes-") as directory:
+            temp = Path(directory)
+            git = self.session(temp, deadline)
+            base = self.fetch(git, temp, self.remote(git, temp))
+            if not base:
+                return
+            tree = os.fsdecode(base)
+            names = git(temp, "ls-tree", "-rz", "--name-only", tree, "--", "jobs/").decode(errors="replace")
+            names = [name for name in names.split("\0") if NOTE_NAME.fullmatch(name)]
+            entries = []
+            for name in names:
+                page = git(temp, "show", f"{tree}:{name}").decode(errors="replace")
+                start = next((line for line in page.splitlines() if line.startswith("Start: ")), "")
+                entries.append((start, name, page))
+            for _, _, page in sorted(entries, reverse=True)[:20]:
+                print(page)
+
+
+def note_page(job, result):
+    started = result["start"]
+    name = f"jobs/{started[:10]}-{job.name[:8]}.md"
+    project = Path(result["cwd"]).name
+    model = result["model"]
+    project = project if not PRIVATE_NOTE.search(project) else "[omitted]"
+    model = model if COMPONENT.fullmatch(model) and not PRIVATE_NOTE.search(model) else "[omitted]"
+    fields = {"Job": job.name, "Tool": result["tool"], "Model": model,
+              "Project": json.dumps(project), "Start": started, "End": result.get("end"),
+              "State": "handed off" if result.get("continued_by") else result["stop_reason"],
+              "Waiting for": result.get("waiting_for"), "Parent job": result.get("parent")}
+    metadata = "\n".join(f"{key}: {value or '-'}" for key, value in fields.items())
+    return name, f"# Offload job\n\n{metadata}\n\n## Progress\n\n{note_tail(job)}\n".encode()
+
+
 class Offload:
     def __init__(self):
         self.home = Path.home().resolve()
@@ -830,6 +978,10 @@ class Offload:
         path = self.home / ".config/offload/config.json"
         self.config = load(path) if path.exists() else {}
         self.sync = Sync(self.config["sync"]) if "sync" in self.config else None
+        self.auto_handoff = self.config.get("auto_handoff", False)
+        if type(self.auto_handoff) is not bool:
+            raise Refusal("auto_handoff must be a boolean")
+        self.notes = SharedNotes(self.config["notes"]) if "notes" in self.config else None
         self.env = env_for_job()
         self.buffers = {tool: DEFAULT | self.config.get("buffers", {}).get(tool, {}) for tool in TOOLS}
         for tool in TOOLS:
@@ -837,6 +989,28 @@ class Offload:
                 if key not in DEFAULT or not isinstance(value, (int, float)) or not 0 <= value <= 100:
                     raise Refusal(f"invalid {tool} buffer {key}")
         self.buffers["kimi"]["monthly"] = min(self.buffers["kimi"]["monthly"], 80)
+
+    def publish_notes(self, job, result, prior_worker=None, wait=False, previous=None):
+        if not self.notes:
+            return None
+        deadline = time.monotonic() + 20
+
+        def publish():
+            try:
+                if prior_worker:
+                    prior_worker.join(timeout=max(0, deadline - time.monotonic()))
+                pages = dict([note_page(job, result)])
+                if previous:
+                    pages.update([note_page(*previous)])
+                self.notes.publish(pages, deadline)
+            except SYNC_ERRORS + (RuntimeError,):
+                say("could not publish shared job notes")
+
+        worker = threading.Thread(target=publish, daemon=True)
+        worker.start()
+        if wait:
+            worker.join(timeout=max(0, deadline - time.monotonic()))
+        return worker
 
     def quota(self, tool):
         return quota(tool, self.home, self.env)
@@ -848,6 +1022,15 @@ class Offload:
             return "Kimi is not allowed in this folder (configure kimi_projects)"
         return None
 
+    def location(self, tool, cwd, root, sandboxed=False):
+        if tool != "kimi" and not sandboxed:
+            return None
+        # Match the sandbox's nearest .git boundary as well as Git's worktree root.
+        sandbox_root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+        if cwd.resolve() != cwd or cwd != root or sandbox_root != root:
+            return "Kimi requires an exact listed project folder"
+        return self.allowed("kimi", cwd)
+
     def signed_in(self, tool):
         if tool == "kimi":
             return kimi_subscription(self.home)
@@ -858,41 +1041,69 @@ class Offload:
         except (OSError, sp.TimeoutExpired):
             return False
 
-    def select(self, target, root, short, model=None):
+    def select(self, target, root, short, model=None, cwd=None, fallback=False, sandboxed=False, selection=None):
         preferred = ("kimi" if model in KIMI_MODELS else "codex") if model else self.config.get("preferred", "codex")
         if preferred not in TOOLS:
             raise Refusal("preferred must be codex or kimi")
         choices = (preferred, other(preferred)) if target == "auto" else (target,)
+        if fallback:
+            choices = ("codex", "kimi")
         refusals = []
-        quota_refusal = False
+        quota_refusal = codex_blocked = False
         for tool in choices:
-            if reason := self.allowed(tool, root):
+            if reason := self.location(tool, cwd or root, root, sandboxed):
                 refusals.append(reason)
+                if fallback and tool == "codex":
+                    break
                 continue
             if not self.signed_in(tool):
                 refusals.append(f"{tool} requires a subscription sign-in")
+                if fallback and tool == "codex":
+                    break
                 continue
             readings = self.quota(tool)
             if any(value is None for value in readings.values()):
                 say(describe(tool, readings))
             if blocked(readings, self.buffers[tool]):
                 quota_refusal = True
+                codex_blocked |= tool == "codex"
                 refusals.append(describe(tool, readings))
             elif tool == "kimi" and not short and any(value is None for value in readings.values()):
                 quota_refusal = True
                 refusals.append(f"{describe(tool, readings)}; Kimi requires --short when quota is unknown")
             else:
+                if selection is not None:
+                    selection["switched"] = (target == "auto" and tool != preferred) or (fallback and tool == "kimi")
                 return tool
-        raise Refusal("\n".join(refusals), 75 if target == "auto" or quota_refusal else 1)
+        error = Refusal("\n".join(refusals), 75 if target == "auto" or quota_refusal else 1)
+        error.waiting_for = "codex" if codex_blocked or "kimi" in choices else None
+        raise error
 
     def start(self, opts, cwd, root, brief, task, parent=None):
-        tool = self.select(opts.to, root, opts.short, opts.model)
+        handoff = self.auto_handoff if opts.handoff is None else opts.handoff
+        fallback = opts.to is None and handoff and self.auto_handoff
+        sandboxed = getattr(opts, "sandboxed_check", False) and bool(opts.check)
+        target = opts.to or "codex"
+        job = self.state / uuid.uuid4().hex
+        selection = {}
+        try:
+            tool = self.select(target, root, opts.short, opts.model, cwd, fallback, sandboxed, selection)
+        except Refusal as error:
+            if getattr(error, "waiting_for", None):
+                job.mkdir(mode=0o700)
+                result = dict(tool=target if target != "auto" else "codex",
+                              model=opts.model or "default", start=now(), end=now(),
+                              stop_reason="start refused", cwd=str(cwd), root=str(root),
+                              exit_code=error.code, parent=parent, waiting_for="codex")
+                save(job / "result.json", result)
+                self.publish_notes(job, result, wait=True)
+            raise
+        automatic = handoff and not parent and not selection["switched"]
         model = opts.model
-        if opts.to == "auto" and model and (model in KIMI_MODELS) != (tool == "kimi"):
+        if (target == "auto" or fallback) and model and (model in KIMI_MODELS) != (tool == "kimi"):
             model = None
         if tool == "kimi" and model is None:
             model = "kimi-for-coding"
-        job = self.state / uuid.uuid4().hex
         job.mkdir(mode=0o700)
         (job / "notes").mkdir(mode=0o700)
         (job / "notes/progress.md").touch(mode=0o600)
@@ -915,6 +1126,14 @@ class Offload:
         for filename in ("log", "stderr.log"):
             (job / filename).touch()
         save(job / "result.json", result)
+        previous_note = None
+        if parent:
+            previous = self.state / parent
+            prior = load(previous / "result.json")
+            prior["continued_by"] = job.name
+            save(previous / "result.json", prior)
+            previous_note = (previous, prior)
+        initial_notes = self.publish_notes(job, result.copy(), previous=previous_note)
         say(f"job {job.name} ({tool})")
         args = arguments(tool, model, cwd, opts.write, job)
         start_clock = time.monotonic()
@@ -925,9 +1144,12 @@ class Offload:
         else:
             path = "/run/offload/progress.md" if tool == "kimi" else str(job / "notes/progress.md")
             note = f"Update {json.dumps(path)} as you work, before starting each major step."
+        if self.notes:
+            note += " Shared progress should contain summary prose only. Omit the brief, paths, commands, output, and private data."
         prompt = (note + " Record what is done, what you decided and why, what is left, and how to check.\n"
                   "The host runs any requested check separately. Use its exit status when given.\n\n" + task)
 
+        env = self.env | {"OFFLOAD_PROJECT": str(root)}
         sync_job = JobSync(self.sync, job, root, result) if self.sync else None
 
         def limits():
@@ -949,12 +1171,16 @@ class Offload:
         code, stop = 1, "runner failed"
         try:
             for attempt in range(4):
-                code, reason = run_agent(args, prompt, cwd, self.env, job, result, poll, deadline)
+                if reason := self.location(tool, cwd, root, sandboxed):
+                    raise Refusal(reason)
+                code, reason = run_agent(args, prompt, cwd, env, job, result, poll, deadline)
                 stop = reason or ("completed" if code == 0 else "agent failed")
                 if not opts.check:
                     break
                 output = job / f"check-{attempt + 1}.log"
-                check_code = run_check(opts.check, cwd, self.env, output, deadline, result["sandboxed_check"])
+                if result["sandboxed_check"] and (reason := self.location("kimi", cwd, root)):
+                    raise Refusal(reason)
+                check_code = run_check(opts.check, cwd, env, output, deadline, result["sandboxed_check"])
                 result["check"] = {"exit_code": check_code, "output": output.name}
                 say(f"check exited {check_code} ({output})")
                 if reason or check_code == 0:
@@ -971,16 +1197,26 @@ class Offload:
                           "Fix the failure within the original task scope. Check output:\n" + read_notes(output))
         except (KeyboardInterrupt, InterruptedError):
             code, stop = 130, "interrupted"
+        except Refusal as error:
+            code, stop = error.code, "runner refused"
+            raise
         finally:
             save(job / "ending.json", snapshot(root))
             result.update(end=now(), stop_reason=stop, exit_code=code)
+            if stop == "usage limit reached" and (tool == "codex" or fallback or parent):
+                result["waiting_for"] = "codex"
             save(job / "result.json", result)
+            if previous_note and stop != "runner refused":
+                prior.pop("waiting_for", None)
+                save(previous / "result.json", prior)
+            self.publish_notes(job, result, prior_worker=initial_notes, wait=True, previous=previous_note)
             if sync_job:
                 sync_job.finish()
         if stop == "usage limit reached":
             target = other(tool)
-            say(f"offload handoff {job.name} --to {target}")
-            if opts.handoff and not parent:
+            if self.location(target, cwd, root) is None:
+                say(f"offload handoff {job.name} --to {target}")
+            if automatic:
                 try:
                     return self.handoff(job.name, target, False, locked=True)
                 except Refusal as error:
@@ -999,11 +1235,13 @@ class Offload:
             result = load(job / "result.json")
             if result.get("applied") is False:
                 raise Refusal("apply this job with offload pull --yes before handoff")
+            if result.get("stop_reason") == "start refused":
+                raise Refusal("the first job did not start")
             if not result["end"]:
                 raise Refusal("the first job is still running or has no recorded end")
             if result["tool"] == target:
                 raise Refusal("handoff must use the other tool")
-            if reason := self.allowed(target, root):
+            if reason := self.location(target, cwd, root):
                 raise Refusal(reason)
             if not cwd.is_dir() or folder(cwd) != root:
                 raise Refusal("the original project folder is unavailable")
@@ -1057,7 +1295,7 @@ class Offload:
                     except SYNC_ERRORS:
                         say("skipped unreadable remote job")
             for modified, data in sorted(jobs, key=lambda item: item[0], reverse=True):
-                date = dt.datetime.fromtimestamp(modified, dt.timezone.utc).isoformat(timespec="seconds")
+                date = dt.datetime.fromtimestamp(modified, dt.timezone.utc).isoformat(timespec="microseconds")
                 print(data["id"], data["project"], json.dumps(data["machine"]),
                       data["tool"], data["state"], date)
             self.prune_remote(credentials)
@@ -1177,8 +1415,16 @@ class Offload:
     def jobs(self):
         jobs = [(path.parent.name, load(path)) for path in self.state.glob("*/result.json")
                 if len(path.parent.name) == 32]
+        completed = {}
+        for _, result in jobs:
+            if result.get("stop_reason") == "completed" and result.get("exit_code") == 0:
+                cwd = result["cwd"]
+                completed[cwd] = max(completed.get(cwd, ""), result["end"])
         for job, result in sorted(jobs, key=lambda pair: pair[1]["start"], reverse=True)[:20]:
-            print(job, result["start"], result["tool"], result["stop_reason"], json.dumps(result["cwd"]))
+            state = result["stop_reason"]
+            if result.get("waiting_for") == "codex" and completed.get(result["cwd"], "") <= result["end"]:
+                state = "waiting for codex"
+            print(job, result["start"], result["tool"], state, json.dumps(result["cwd"]))
 
 
 def other(tool):
@@ -1205,6 +1451,15 @@ def main(argv):
         opts = parser.parse_args(argv[1:])
         Offload().pull(opts.id, opts.directory, opts.yes)
         return 0
+    if argv == ["jobs", "--notes"]:
+        notes = Offload().notes
+        if not notes:
+            raise Refusal("shared job notes are disabled")
+        try:
+            notes.list()
+        except SYNC_ERRORS:
+            raise Refusal("could not read shared job notes") from None
+        return 0
     if argv == ["jobs", "--remote"]:
         Offload().remote_jobs()
         return 0
@@ -1214,10 +1469,13 @@ def main(argv):
     parser.add_argument("-w", dest="write", action="store_true", help="allow edits in the project")
     parser.add_argument("-C", dest="directory", default=".")
     parser.add_argument("-m", dest="model")
-    parser.add_argument("--to", choices=(*TOOLS, "auto"), default="codex")
+    parser.add_argument("--to", choices=(*TOOLS, "auto"))
     parser.add_argument("--short", action="store_true", help="limit this job to five minutes")
     parser.add_argument("--check", metavar="CMD")
-    parser.add_argument("--handoff", action="store_true", help="switch tools once when a running job hits its limit")
+    handoff = parser.add_mutually_exclusive_group()
+    handoff.add_argument("--handoff", action="store_true", default=None,
+                         help="switch tools once when a running job hits its limit")
+    handoff.add_argument("--no-handoff", dest="handoff", action="store_false")
     parser.add_argument("--limits", action="store_true")
     parser.add_argument("task", nargs="?", help="task text, or - to read from stdin")
     opts = parser.parse_args(argv)
