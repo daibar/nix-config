@@ -30,8 +30,10 @@ in {
     codex
     (unstable.writeShellApplication {
       name = "offload";
-      runtimeInputs = [ codex ];
-      text = builtins.readFile ./codex/offload.sh;
+      runtimeInputs = [ codex unstable.python3 pkgs.git ];
+      text = ''
+        exec python3 -I ${./codex/offload.py} "$@"
+      '';
     })
   ];
 }

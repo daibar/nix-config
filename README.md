@@ -54,3 +54,43 @@ note: use -b backup flag as necessary
 
 ## Tips:
 Always commit your changes before using switch.  If you have uncommitted changes they won't be found during install!
+
+## Offload jobs
+
+`offload "TASK"` uses Codex and opens the project read-only by default. Use
+`-w` to allow edits, `-C DIR` to select the working directory, and `-m MODEL`
+to select a model. Pass `-` in place of the task to keep its text out of the
+initial process arguments.
+
+```sh
+offload --limits
+offload -w --to auto --check 'make test' --handoff - < brief.md
+offload jobs
+offload handoff JOB_ID --to kimi
+```
+
+Configure tool choice and buffers in `~/.config/offload/config.json`. All
+thresholds are percentages. Each Kimi project entry must be the project root.
+Omit `kimi_projects` to keep Kimi disabled in every project.
+
+```json
+{
+  "preferred": "codex",
+  "kimi_projects": [],
+  "buffers": {
+    "codex": {"5h": 80, "weekly": 85, "stop": 95},
+    "kimi": {"5h": 80, "weekly": 85, "monthly": 80, "stop": 95}
+  }
+}
+```
+
+Use `--short` for a Kimi job or handoff when its quota is unknown. The agent
+gets five minutes. `--check` can trigger up to three repair attempts. It
+runs on the host, except for a project that Kimi worked on in this job or the one before a handoff: there it
+runs in Kimi's sandbox. `--handoff` permits one automatic switch at a quota cutoff. Use
+`--yes` on a manual handoff to accept worktree drift shown by the command.
+State and logs live under `~/.local/state/offload`. Drift checks cover tracked
+and unignored files and the Git index.
+
+Run the offline stand-in tests with
+`python3 -m unittest discover -s tests`.
