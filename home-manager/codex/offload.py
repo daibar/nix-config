@@ -433,6 +433,7 @@ def run_check(command, cwd, env, output, deadline, sandboxed=False):
 
 
 MAX_SYNC = 5_000_000
+MAX_NOTE_PAGE = 64_000
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 COMPONENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 PROJECT_ID = re.compile(r"[0-9a-f]{24}")
@@ -953,6 +954,93 @@ class SharedNotes:
                 print(page)
 
 
+class SpaceNotes:
+    """Job notes in a private bucket; an optional git branch keeps a backup copy."""
+    FIELDS = ("endpoint", "bucket", "prefix", "key_id_secret", "key_secret_secret")
+
+    def __init__(self, config):
+        if not isinstance(config, dict) or set(config) - set(self.FIELDS) - {"backup"}:
+            raise Refusal("notes takes endpoint, bucket, prefix, two secret names and an optional backup")
+        self.space = Sync({key: config.get(key) for key in self.FIELDS})
+        self.backup = SharedNotes(config["backup"]) if "backup" in config else None
+        self.cached = None
+        self.lock = threading.Lock()
+
+    def credentials(self):
+        """Read the key once per process and keep it in memory only: Bitwarden throttles quick repeats."""
+        with self.lock:
+            for pause in (1, 3, None):
+                if self.cached is not None:
+                    break
+                try:
+                    self.cached = self.space.credentials()
+                except SYNC_ERRORS:
+                    if pause is None:
+                        raise
+                    time.sleep(pause)
+            return self.cached
+
+    def check(self, deadline):
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError
+
+    def publish(self, pages, deadline):
+        failure = None
+        try:
+            credentials = self.credentials()
+            for name, page in pages.items():
+                if not NOTE_NAME.fullmatch(name):
+                    raise ValueError("invalid note name")
+                self.check(deadline)
+                self.space.request(credentials, "PUT", self.space.prefix + name, data=page)
+        except SYNC_ERRORS as error:
+            failure = error
+        if self.backup:
+            try:
+                self.backup.publish(pages, deadline)
+            except SYNC_ERRORS + (RuntimeError,):
+                say("could not update the job notes backup")
+        if failure is not None:
+            raise failure
+
+    def list(self, limit=20):
+        deadline = time.monotonic() + 20
+        credentials = self.credentials()
+        query = {"list-type": "2", "prefix": self.space.prefix + "jobs/"}
+        found, seen = [], set()
+        while True:
+            self.check(deadline)
+            body = self.space.request(credentials, "GET", query=query)
+            if b"<!" in body.replace(b"\x00", b""):
+                raise ValueError("invalid listing")
+            xml = ET.fromstring(body.decode("utf-8"))
+            if xml.tag.split("}")[-1] != "ListBucketResult":
+                raise ValueError("invalid listing")
+            for item in xml.findall("{*}Contents"):
+                key = item.findtext("{*}Key") or ""
+                if key.startswith(self.space.prefix) and NOTE_NAME.fullmatch(key[len(self.space.prefix):]):
+                    found.append((timestamp(item.findtext("{*}LastModified")), key))
+            if xml.findtext("{*}IsTruncated") != "true":
+                break
+            token = xml.findtext("{*}NextContinuationToken")
+            if not token or token in seen:
+                raise ValueError("invalid listing pagination")
+            seen.add(token)
+            query["continuation-token"] = token
+        entries = []
+        for _, key in sorted(found, reverse=True)[:limit * 2]:
+            self.check(deadline)
+            page = self.space.request(credentials, "GET", key)[:MAX_NOTE_PAGE].decode(errors="replace")
+            start = next((line for line in page.splitlines() if line.startswith("Start: ")), "")
+            entries.append((start, key, page))
+        for _, _, page in sorted(entries, reverse=True)[:limit]:
+            print(page)
+
+
+def notes_store(config):
+    return SpaceNotes(config) if isinstance(config, dict) and "bucket" in config else SharedNotes(config)
+
+
 def note_page(job, result):
     started = result["start"]
     name = f"jobs/{started[:10]}-{job.name[:8]}.md"
@@ -981,7 +1069,7 @@ class Offload:
         self.auto_handoff = self.config.get("auto_handoff", False)
         if type(self.auto_handoff) is not bool:
             raise Refusal("auto_handoff must be a boolean")
-        self.notes = SharedNotes(self.config["notes"]) if "notes" in self.config else None
+        self.notes = notes_store(self.config["notes"]) if "notes" in self.config else None
         self.env = env_for_job()
         self.buffers = {tool: DEFAULT | self.config.get("buffers", {}).get(tool, {}) for tool in TOOLS}
         for tool in TOOLS:
