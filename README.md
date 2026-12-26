@@ -92,7 +92,12 @@ runs in Kimi's sandbox. Kimi requires the exact listed directory, including
 when a job is handed off. `--handoff` permits one automatic switch at a quota
 cutoff. Set `"auto_handoff": true` to enable it by default and let an implicit
 Codex start fall back to Kimi at the Codex buffer. `--no-handoff` opts out for
-one job. `--to codex` keeps the start on Codex. `offload jobs` shows jobs
+one job. **Codex pace:** when Codex's weekly use runs more than 5 points
+ahead of the share of the week gone (on course to run out before the reset), a job that offload
+picks the tool for (no `--to`, no `-m`) and that runs in a `kimi_projects` folder goes to Kimi
+first and to Codex only if Kimi can't take it. Kimi's own limits and folder list still apply, and
+other folders stay on Codex. `offload --limits` shows the pace. Set `"pace_routing": false` to turn
+it off. `--to codex` keeps the start on Codex. `offload jobs` shows jobs
 waiting for Codex. Use `--yes` on a manual handoff to accept worktree drift shown by the command.
 State and logs live under `~/.local/state/offload`. Drift checks cover tracked
 and unignored files and the Git index.

@@ -230,6 +230,43 @@ def describe(tool, readings):
         for name, value in readings.items())
 
 
+WEEK = 7 * 86400
+PACE_MARGIN = 5  # percentage points of slack before a weekly window counts as over pace
+
+
+def pace(readings, current=None):
+    """(used %, share of the week gone %, projected % at reset) for a weekly reading, or None."""
+    value = readings.get("weekly")
+    if not value or not value[1]:
+        return None
+    try:
+        left = timestamp(value[1]) - (time.time() if current is None else current)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 < left <= WEEK:
+        return None
+    gone = 100 * (WEEK - left) / WEEK
+    projected = value[0] * 100 / gone if gone > 0 else (0 if value[0] == 0 else float("inf"))
+    return value[0], gone, projected
+
+
+def over_pace(readings, current=None):
+    """True when weekly use runs ahead of the time gone in the week, so it would run out before the reset."""
+    measured = pace(readings, current)
+    return bool(measured) and measured[0] > measured[1] + PACE_MARGIN
+
+
+def describe_pace(tool, readings, current=None):
+    measured = pace(readings, current)
+    if not measured:
+        return f"{tool} weekly pace: unknown"
+    used, gone, projected = measured
+    state = "over pace" if over_pace(readings, current) else "on pace"
+    ahead = f"{min(projected, 999):.0f}%" if projected != float("inf") else "unbounded"
+    return (f"{tool} weekly pace: {used:g}% used with {gone:.1f}% of the week gone, "
+            f"heading for {ahead} by the reset ({state})")
+
+
 def blocked(readings, buffers, running=False):
     return any(value and value[0] >= (buffers["stop"] if running else buffers[name])
                for name, value in readings.items() if running or name in buffers)
@@ -1129,13 +1166,29 @@ class Offload:
         except (OSError, sp.TimeoutExpired):
             return False
 
-    def select(self, target, root, short, model=None, cwd=None, fallback=False, sandboxed=False, selection=None):
+    def pace_bias(self, cwd, root, sandboxed, readings):
+        """Kimi first when Codex's weekly use is over pace and this folder is one Kimi may work in."""
+        if self.config.get("pace_routing", True) is not True or self.location("kimi", cwd, root, sandboxed):
+            return False
+        readings["codex"] = self.quota("codex")
+        if over_pace(readings["codex"]):
+            say(describe_pace("codex", readings["codex"]) + "; trying Kimi first")
+            return True
+        return False
+
+    def select(self, target, root, short, model=None, cwd=None, fallback=False, sandboxed=False, selection=None,
+               bias=False):
         preferred = ("kimi" if model in KIMI_MODELS else "codex") if model else self.config.get("preferred", "codex")
         if preferred not in TOOLS:
             raise Refusal("preferred must be codex or kimi")
         choices = (preferred, other(preferred)) if target == "auto" else (target,)
         if fallback:
             choices = ("codex", "kimi")
+        cached = {}
+        biased = (bias and model is None and "kimi" in choices and len(choices) == 2
+                  and self.pace_bias(cwd or root, root, sandboxed, cached))
+        if biased:
+            choices = ("kimi", "codex")
         refusals = []
         quota_refusal = codex_blocked = False
         for tool in choices:
@@ -1149,7 +1202,7 @@ class Offload:
                 if fallback and tool == "codex":
                     break
                 continue
-            readings = self.quota(tool)
+            readings = cached.pop(tool, None) or self.quota(tool)
             if any(value is None for value in readings.values()):
                 say(describe(tool, readings))
             if blocked(readings, self.buffers[tool]):
@@ -1161,7 +1214,9 @@ class Offload:
                 refusals.append(f"{describe(tool, readings)}; Kimi requires --short when quota is unknown")
             else:
                 if selection is not None:
-                    selection["switched"] = (target == "auto" and tool != preferred) or (fallback and tool == "kimi")
+                    selection["switched"] = (not biased and ((target == "auto" and tool != preferred)
+                                                             or (fallback and tool == "kimi")))
+                    selection["pace"] = biased and tool == "kimi"
                 return tool
         error = Refusal("\n".join(refusals), 75 if target == "auto" or quota_refusal else 1)
         error.waiting_for = "codex" if codex_blocked or "kimi" in choices else None
@@ -1175,7 +1230,8 @@ class Offload:
         job = self.state / uuid.uuid4().hex
         selection = {}
         try:
-            tool = self.select(target, root, opts.short, opts.model, cwd, fallback, sandboxed, selection)
+            bias = opts.to in (None, "auto") and not parent
+            tool = self.select(target, root, opts.short, opts.model, cwd, fallback, sandboxed, selection, bias)
         except Refusal as error:
             if getattr(error, "waiting_for", None):
                 job.mkdir(mode=0o700)
@@ -1570,7 +1626,10 @@ def main(argv):
     app = Offload()
     if opts.limits:
         for tool in TOOLS:
-            print(describe(tool, app.quota(tool)))
+            readings = app.quota(tool)
+            print(describe(tool, readings))
+            if tool == "codex":
+                print(describe_pace(tool, readings))
         return 0
     if not opts.task:
         parser.error("a task is required")
