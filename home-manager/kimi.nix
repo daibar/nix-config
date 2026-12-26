@@ -13,16 +13,17 @@
       sha256 = "1de24a5bee0aa92459ff7a9e00a41043cf6f3e1b84e7e624b5c7dcfd866cefba";
     };
     sourceRoot = ".";
-    nativeBuildInputs = [ unstable.makeWrapper ];
     dontBuild = true;
     dontFixup = true; # patching breaks the program, so it needs a normal Linux (not NixOS)
-    installPhase = ''
-      install -Dm755 kimi $out/libexec/kimi
-      makeWrapper $out/libexec/kimi $out/bin/kimi \
-        --set KIMI_CODE_NO_AUTO_UPDATE 1 --set KIMI_DISABLE_TELEMETRY 1
-    '';
+    installPhase = "install -Dm755 kimi $out/libexec/kimi";
     meta.platforms = [ "x86_64-linux" ];
   };
 in {
-  home.packages = [ kimi ];
+  # `kimi` always runs in the sandbox (kimi/sandbox.py). It needs the system's own bwrap, which Ubuntu
+  # allows to make sandboxes (apt install bubblewrap), and python3. Test: tests/kimi-sandbox.sh
+  home.packages = [
+    (unstable.writeShellScriptBin "kimi" ''
+      exec /usr/bin/python3 -I ${./kimi/sandbox.py} ${kimi}/libexec/kimi "$@"
+    '')
+  ];
 }
