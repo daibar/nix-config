@@ -102,11 +102,29 @@ Run the offline stand-in tests with
 
 ### Sharing job notes
 
-Add `"notes": {"repo": "/path/to/local/clone", "branch": "job-notes"}` to opt
-in. Use a separate clone with an `origin` and a branch other than its remote
-default. The runner publishes job metadata and up to 8 KB of
-filtered progress in the background. Keep progress to summary prose.
-`offload jobs --notes` lists the newest 20 entries.
+Notes live in a private bucket (DigitalOcean Space `daibar-job-notes`, nyc3), one short page per job
+at `<prefix>/jobs/<date>-<job>.md`. A git branch can keep a backup copy:
+
+```json
+"notes": {
+  "endpoint": "https://nyc3.digitaloceanspaces.com",
+  "bucket": "daibar-job-notes",
+  "prefix": "offload",
+  "key_id_secret": "offload.job-notes-key-id",
+  "key_secret_secret": "offload.job-notes-key-secret",
+  "backup": {"repo": "~/code/notes", "branch": "job-notes"}
+}
+```
+
+The key is read with `secret NAME` (Bitwarden, agent-ops) when notes are written or read; it can only
+reach that bucket. The runner publishes job metadata and up to 8 KB of filtered progress in the
+background. Keep progress to summary prose. The bucket copy is the main one: if it fails the job
+says so, while a failed backup only prints a warning. `offload jobs --notes` lists the newest 20
+entries from the bucket.
+
+The older form, `"notes": {"repo": "/path/to/local/clone", "branch": "job-notes"}`, still works
+and keeps notes only in git. Use a separate clone with an `origin` and a branch other than its
+remote default.
 
 ### Moving a job to another machine
 
