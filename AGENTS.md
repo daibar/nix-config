@@ -11,8 +11,11 @@ Home-manager and NixOS config. This repo is **public**: no secrets, private host
 
 ## Working here
 
+- House rules: `AGENTS.md` in the owner's private `agent-ops` repository. Read them first if you can.
 - Work on a branch and open a pull request. Don't merge without the owner's say-so.
 - Before committing, check that the config still evaluates.
+- Claude low: from 80% of Claude's 5-hour or weekly limit, Claude does only critical tasks and tells the owner; other work goes to an agent allowed to see it, or waits.
+  On agent-box, `lowstate.py` in the dashboard repo's `usage/` shows the state; elsewhere use `/usage`.
 
 ## Two agents, one set of instructions
 
