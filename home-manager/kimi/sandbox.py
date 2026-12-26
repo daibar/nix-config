@@ -76,6 +76,8 @@ def command(real, args, root, home, env, proxy, new_session):
     for g in git_folders(root):
         c += ["--ro-bind", str(g), str(g)]
     c += ["--ro-bind", proxy, SOCKET, "--ro-bind", os.path.abspath(__file__), INSIDE]
+    # Outside the project a write must fail, not land in a scratch folder that vanishes with the sandbox.
+    c += ["--remount-ro", str(home), "--remount-ro", "/run", "--remount-ro", "/"]
     url = f"http://127.0.0.1:{PORT}"
     keep = {k: v for k, v in env.items() if k in KEEP or k.startswith("LC_")}
     keep |= {"HOME": str(home), "PATH": f"{profile}/bin:/usr/local/bin:/usr/bin:/bin", "HTTPS_PROXY": url, "https_proxy": url,

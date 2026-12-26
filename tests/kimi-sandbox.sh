@@ -26,6 +26,11 @@ check "can't read next to the project"   "$(yes_no "$work/p" "cat $work/other/fi
 check "can't read the home folder"       "$(yes_no "$work/p" 'cat ~/.kimi-sandbox-test')" no
 inside "$work/p" 'echo x > ~/.kimi-sandbox-test' >/dev/null
 check "can't change the home folder"     "$(cat "$HOME/.kimi-sandbox-test")" private
+check "a write to the home folder fails" "$(yes_no "$work/p" 'echo x > ~/lost')" no
+here="$HOME/kimi-sandbox-test/p"; mkdir -p "$here"
+check "a home project can be edited"     "$(yes_no "$here" 'echo x > new')" yes
+check "a write next to it fails"         "$(yes_no "$here" 'echo x > ../lost')" no
+rm -f "$here/new"; rmdir "$here" "$HOME/kimi-sandbox-test"
 check "home shows only its own state"    "$(inside "$work/p" 'ls -A ~ | grep -v -x -e .kimi-code -e .nix-profile | wc -l')" 0
 check "can't write to system folders"    "$(yes_no "$work/p" 'touch /etc/x || touch /usr/x')" no
 check "doesn't see other variables"      "$(inside "$work/p" 'echo "${FAKE_TOKEN:-none}${SSH_AUTH_SOCK:-none}"')" nonenone
