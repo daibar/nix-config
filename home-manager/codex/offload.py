@@ -1167,8 +1167,14 @@ class Offload:
             return False
 
     def pace_bias(self, cwd, root, sandboxed, readings):
-        """Kimi first when Codex's weekly use is over pace and this folder is one Kimi may work in."""
-        if self.config.get("pace_routing", True) is not True or self.location("kimi", cwd, root, sandboxed):
+        """Kimi first in a folder Kimi may work in: always (kimi_first, the default), or else only while Codex's
+        weekly use is over pace (pace_routing). Other folders are left alone."""
+        if self.location("kimi", cwd, root, sandboxed):
+            return False
+        if self.config.get("kimi_first", True) is True:
+            say("Kimi first for this folder (kimi_first)")
+            return True
+        if self.config.get("pace_routing", True) is not True:
             return False
         readings["codex"] = self.quota("codex")
         if over_pace(readings["codex"]):
@@ -1226,7 +1232,8 @@ class Offload:
         handoff = self.auto_handoff if opts.handoff is None else opts.handoff
         fallback = opts.to is None and handoff and self.auto_handoff
         sandboxed = getattr(opts, "sandboxed_check", False) and bool(opts.check)
-        target = opts.to or "codex"
+        # With kimi_first, a start without --to tries both tools (Kimi first where it may work).
+        target = opts.to or ("auto" if self.config.get("kimi_first", True) is True else "codex")
         job = self.state / uuid.uuid4().hex
         selection = {}
         try:
