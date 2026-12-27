@@ -262,6 +262,8 @@ class Jobs(unittest.TestCase):
             os.kill(int((self.project / "worker").read_text()), 0)
 
     def test_auto_start_fallback_waiting_and_exact_folders(self):
+        # The Codex-first start with a fallback to Kimi (kimi_first off).
+        self.app.config["kimi_first"] = False
         self.app.auto_handoff = True
         opts = self.opts(None, handoff=None)
         full = self.good | {"codex": self.good["codex"] | {"5h": (80, "tomorrow")}}

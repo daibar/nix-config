@@ -57,7 +57,8 @@ Always commit your changes before using switch.  If you have uncommitted changes
 
 ## Offload jobs
 
-`offload "TASK"` uses Codex and opens the project read-only by default. Use
+`offload "TASK"` uses Kimi first in a `kimi_projects` folder (the owner's games, Curio and Desk), and Codex
+everywhere else or when Kimi can't take the job. It opens the project read-only by default. Use
 `-w` to allow edits, `-C DIR` to select the working directory, and `-m MODEL`
 to select a model. Pass `-` in place of the task to keep its text out of the
 initial process arguments.
@@ -77,6 +78,7 @@ Omit `kimi_projects` to keep Kimi disabled in every project.
 {
   "preferred": "codex",
   "auto_handoff": false,
+  "kimi_first": true,
   "kimi_projects": [],
   "buffers": {
     "codex": {"5h": 80, "weekly": 85, "stop": 95},
@@ -92,7 +94,10 @@ runs in Kimi's sandbox. Kimi requires the exact listed directory, including
 when a job is handed off. `--handoff` permits one automatic switch at a quota
 cutoff. Set `"auto_handoff": true` to enable it by default and let an implicit
 Codex start fall back to Kimi at the Codex buffer. `--no-handoff` opts out for
-one job. **Codex pace:** when Codex's weekly use runs more than 5 points
+one job. **Kimi first** (`"kimi_first": true`, the default): a job that offload picks the tool for
+(no `--to`, no `-m`) and that runs in a `kimi_projects` folder goes to Kimi first and to Codex only if
+Kimi can't take it (its limit, or no sign-in). Other folders stay on Codex. Set `"kimi_first": false`
+for the older behaviour below. **Codex pace:** when Codex's weekly use runs more than 5 points
 ahead of the share of the week gone (on course to run out before the reset), a job that offload
 picks the tool for (no `--to`, no `-m`) and that runs in a `kimi_projects` folder goes to Kimi
 first and to Codex only if Kimi can't take it. Kimi's own limits and folder list still apply, and

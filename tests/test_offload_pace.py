@@ -47,7 +47,9 @@ class Pace(unittest.TestCase):
 
     def config(self, **extra):
         path = self.home / ".config/offload/config.json"
-        path.write_text(json.dumps({"kimi_projects": [str(self.project)], "auto_handoff": True} | extra))
+        # These tests cover pace routing on its own, so kimi_first is off unless a test turns it on.
+        path.write_text(json.dumps({"kimi_projects": [str(self.project)], "auto_handoff": True,
+                                    "kimi_first": False} | extra))
         self.app = offload.Offload()
 
     def chosen(self, opts, quotas):
@@ -67,6 +69,27 @@ class Pace(unittest.TestCase):
         self.assertEqual(self.chosen(self.opts(None, handoff=None, model="gpt-test"), over), "codex")
         self.config(pace_routing=False)
         self.assertEqual(self.chosen(self.opts(None, handoff=None), over), "codex")
+
+    def test_kimi_first_by_default(self):
+        # The default: Kimi first in its own folders whatever Codex's pace, with or without auto handoff.
+        self.config(kimi_first=True)
+        self.assertEqual(self.chosen(self.opts(None, handoff=None), self.quotas(5)), "kimi")
+        self.config(kimi_first=True, auto_handoff=False)
+        self.assertEqual(self.chosen(self.opts(None, handoff=None), self.quotas(5)), "kimi")
+        # Explicit choices are kept.
+        self.assertEqual(self.chosen(self.opts("codex", handoff=None), self.quotas(5)), "codex")
+        # Folders Kimi may not use still go to Codex.
+        self.config(kimi_first=True, kimi_projects=[])
+        self.assertEqual(self.chosen(self.opts(None, handoff=None), self.quotas(5)), "codex")
+        # Kimi at its own limit: the job goes to Codex.
+        self.config(kimi_first=True)
+        full_kimi = self.quotas(5) | {"kimi": dict.fromkeys(offload.WINDOWS["kimi"], (99, "tomorrow"))}
+        self.assertEqual(self.chosen(self.opts(None, handoff=None), full_kimi), "codex")
+        # The setting is on unless the config turns it off.
+        path = self.home / ".config/offload/config.json"
+        path.write_text(json.dumps({"kimi_projects": [str(self.project)]}))
+        self.app = offload.Offload()
+        self.assertEqual(self.chosen(self.opts(None, handoff=None), self.quotas(5)), "kimi")
 
     def test_kimi_limits_still_hold(self):
         # A folder Kimi may not use stays on Codex, however far over pace Codex is.
