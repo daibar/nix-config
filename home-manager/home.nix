@@ -5,6 +5,7 @@
   lib,
   config,
   pkgs,
+  options,
   unstable,
   ...
 }: {
@@ -14,8 +15,7 @@
     # inputs.nix-colors.homeManagerModule
 
     # You can also split up your configuration and import pieces of it here:
-    ./nvim.nix
-    ./tmux.nix
+    ./terminal.nix
     ./tui.nix
     ./gtarot.nix
     ./gdice.nix
@@ -95,31 +95,18 @@
   nix.package = pkgs.nix;
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
-  # Enable home-manager, zsh and git
+  # Enable home-manager; the terminal setup (zsh, git, gh, atuin, neovim,
+  # nvim, tmux) comes from ./terminal.nix.
   programs.home-manager.enable = true;
-  programs.zsh = {
-    enable = true;
-    plugins = [
-      {
-        name = "powerlevel10k";
-        src = pkgs.zsh-powerlevel10k;
-        file = "share/zsh-powerlevel10k/powerlevel10k.zsh-theme";
-      }
-      {
-        name = "powerlevel10k-config";
-        src = ./p10k-config;
-        file = "p10k.zsh";
-      }
-      {
-        name = "vi-mode";
-        src = pkgs.zsh-vi-mode;
-        file = "share/zsh-vi-mode/zsh-vi-mode.plugin.zsh";
-      }
-    ];
-    oh-my-zsh = {
-      enable = true;
-    };
-    initExtra = ''
+
+  programs.zsh = let
+    # initExtra (home-manager 23.05) was renamed to initContent (24.11+);
+    # use whichever this home-manager declares.
+    zshInit = if options ? programs.zsh.initContent then "initContent" else "initExtra";
+  in {
+    # Before the shared terminal.nix block, as it was before the split, so
+    # the PATH order is unchanged.
+    ${zshInit} = lib.mkOrder 900 (lib.optionalString pkgs.stdenv.isDarwin ''
       # Mac Specific, may need adjustment
       [[ -s "/Users/daibar/scripts/gvm" ]] && source "Users/daibar/scripts/gvm"
       export GVM_ROOT=/Users/daibar/.gvm
@@ -130,52 +117,7 @@
       #
       export PATH=/Users/daibar/.nix-profile/bin:$PATH
       export PATH=/Users/daibar/.local/bin:$PATH
-      export PATH=/nix/var/nix/profiles/default/bin:$PATH
-
-      #zsh-vi-mode keybindings
-      # Bind atuin's own widgets after zsh-vi-mode initializes (it would
-      # otherwise clobber them). The widget loads the selection into the
-      # buffer, unlike running `atuin search -i` which only prints it.
-      zvm_after_init_commands+=(
-        "bindkey -M viins '^t' _atuin_search_widget"
-        "bindkey -M viins '^r' _atuin_search_widget"
-      )
-
-      # format less pager for nice output for programs like pgcli
-      export LESS="-SRXF"
-
-      # aliases
-      alias bonsai="cbonsai -i -l -t 100"
-      alias sqlit-tui='uvx --from sqlit-tui --with redshift-connector sqlit'
-    '';
-  };
-
-  programs.git = {
-    enable = true;
-    userName = "daibar";
-    userEmail = "dannyaibar@gmail.com";
-  };
-
-  # GitHub CLI; also acts as git's credential helper for github.com,
-  # so HTTPS clones of private repos use the `gh auth login` token.
-  programs.gh = {
-    enable = true;
-    enableGitCredentialHelper = true;
-    settings.git_protocol = "https";
-  };
-
-  programs.atuin = {
-    enable = true;
-    enableZshIntegration = true;
-    package = unstable.atuin;
-    # Keep default zsh up-arrow history; atuin only on ^r / ^t
-    flags = [ "--disable-up-arrow" ];
-    settings.enter_accept = false;
-  };
-
-  programs.neovim = {
-    enable = true;
-    package = unstable.neovim-unwrapped;
+    '');
   };
 
   # Nicely reload system units when changing configs
