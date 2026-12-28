@@ -28,6 +28,12 @@ import uuid
 import xml.etree.ElementTree as ET
 
 TOOLS = ("codex", "kimi")
+# DeepSeek (pay-per-use API, owner-approved exception) is overflow only: it finishes a job when Codex or
+# Kimi stop at their usage buffer, only in Kimi's folders and in the same sandbox. Never chosen at start.
+OVERFLOW = "deepseek"
+ALL_TOOLS = (*TOOLS, OVERFLOW)
+SANDBOXED = ("kimi", OVERFLOW)
+DEEPSEEK_MODELS = {"deepseek-flash", "deepseek-v4-pro"}
 WINDOWS = {"codex": ("5h", "weekly"), "kimi": ("5h", "weekly", "monthly", "monthly code")}
 DEFAULT = {"5h": 80, "weekly": 85, "monthly": 80, "stop": 95}
 POLL = 30
@@ -353,7 +359,14 @@ def lock(state, root):
         yield
 
 
-def arguments(tool, model, cwd, writable, job):
+def arguments(tool, model, cwd, writable, job, command=None):
+    if tool == OVERFLOW:
+        # The runner reads the key into its own process only, then starts OpenCode in the Kimi-style sandbox.
+        args = [command, "--offload-job", job.name]
+        if not writable:
+            args += ["--offload-read-only"]
+        return args + ["run", "--standalone", "--auto", "--archived", "--format", "json",
+                       "-m", "deepseek/" + model]
     if tool == "codex":
         args = ["codex", *AUTH, "-a", "never", "-c", "sandbox_workspace_write.network_access=false",
                 "exec", "--json", "--sandbox", "workspace-write" if writable else "read-only",
@@ -423,6 +436,19 @@ def run_agent(args, prompt, cwd, env, job, result, limits, deadline):
                                 message = item.get("text") if (
                                     event.get("type") == "item.completed" and
                                     item.get("type") == "agent_message") else None
+                            elif tool == OVERFLOW:
+                                part = event.get("part") or {}
+                                if event.get("type") == "step_finish" and isinstance(part.get("tokens"), dict):
+                                    used = part["tokens"]
+                                    usage = {"input": used.get("input", 0), "output": used.get("output", 0),
+                                             "reasoning": used.get("reasoning", 0),
+                                             "cached_input": (used.get("cache") or {}).get("read", 0)}
+                                    previous = result["tokens"] or {}
+                                    result["tokens"] = {key: previous.get(key, 0) + value
+                                                        for key, value in usage.items() if isinstance(value, int)}
+                                    if isinstance(part.get("cost"), (int, float)):
+                                        result["cost_usd"] = round(result.get("cost_usd", 0) + part["cost"], 6)
+                                message = part.get("text") if event.get("type") == "text" else None
                             else:
                                 message = event.get("content") if event.get("role") == "assistant" else None
                             if (tool == "codex" and "--add-dir" not in args
@@ -641,7 +667,7 @@ class Sync:
         data = json.loads(self.request(credentials, "GET", key))
         project, job_id, _ = self.layout(key)
         if (not isinstance(data, dict) or data.get("id") != job_id or data.get("project") != project
-                or data.get("tool") not in TOOLS or data.get("state") not in ("running", "finished")
+                or data.get("tool") not in ALL_TOOLS or data.get("state") not in ("running", "finished")
                 or not isinstance(data.get("machine"), str) or not 0 < len(data["machine"]) <= 255
                 or not isinstance(data.get("base"), str) or not COMMIT.fullmatch(data["base"])
                 or not isinstance(data.get("remote"), str) or len(data["remote"]) > 4096
@@ -1114,6 +1140,15 @@ class Offload:
                 if key not in DEFAULT or not isinstance(value, (int, float)) or not 0 <= value <= 100:
                     raise Refusal(f"invalid {tool} buffer {key}")
         self.buffers["kimi"]["monthly"] = min(self.buffers["kimi"]["monthly"], 80)
+        deepseek = self.config.get("deepseek", {})
+        if not isinstance(deepseek, dict):
+            raise Refusal("deepseek must be an object")
+        self.deepseek = {"overflow": False, "command": "~/.local/state/deepseek/run.sh",
+                         "model": "deepseek-flash", "min_balance_usd": 1.0} | deepseek
+        if (type(self.deepseek["overflow"]) is not bool or self.deepseek["model"] not in DEEPSEEK_MODELS
+                or not isinstance(self.deepseek["min_balance_usd"], (int, float))):
+            raise Refusal("invalid deepseek settings")
+        self.deepseek["command"] = str(Path(self.deepseek["command"]).expanduser())
 
     def publish_notes(self, job, result, prior_worker=None, wait=False, previous=None):
         if not self.notes:
@@ -1138,25 +1173,52 @@ class Offload:
         return worker
 
     def quota(self, tool):
+        if tool == OVERFLOW:  # pay-per-use: capped by its prepaid balance (overflow_ready), not by windows
+            return {}
         return quota(tool, self.home, self.env)
 
+    def balance(self):
+        try:
+            out = sp.run([self.deepseek["command"], "--balance"], env=self.env, stdout=sp.PIPE,
+                         stderr=sp.DEVNULL, timeout=30, check=True).stdout
+            return float(out.decode().strip())
+        except (OSError, ValueError, sp.SubprocessError):
+            return None
+
+    def overflow_ready(self, cwd, root):
+        """None when DeepSeek may finish a job here, else the reason it may not."""
+        if not self.deepseek["overflow"]:
+            return "DeepSeek overflow is off (deepseek.overflow)"
+        if reason := self.location(OVERFLOW, cwd, root):
+            return reason
+        if not os.access(self.deepseek["command"], os.X_OK):
+            return "DeepSeek runner not found"
+        balance = self.balance()
+        if balance is None:
+            return "DeepSeek balance unknown"
+        if balance < self.deepseek["min_balance_usd"]:
+            return f"DeepSeek balance ${balance:.2f} is below ${self.deepseek['min_balance_usd']:.2f}"
+        return None
+
     def allowed(self, tool, root):
-        if tool == "kimi" and root not in {
+        if tool in SANDBOXED and root not in {
             Path(path).expanduser().resolve() for path in self.config.get("kimi_projects", [])
         }:
-            return "Kimi is not allowed in this folder (configure kimi_projects)"
+            return f"{'Kimi' if tool == 'kimi' else 'DeepSeek'} is not allowed in this folder (configure kimi_projects)"
         return None
 
     def location(self, tool, cwd, root, sandboxed=False):
-        if tool != "kimi" and not sandboxed:
+        if tool not in SANDBOXED and not sandboxed:
             return None
         # Match the sandbox's nearest .git boundary as well as Git's worktree root.
         sandbox_root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
         if cwd.resolve() != cwd or cwd != root or sandbox_root != root:
-            return "Kimi requires an exact listed project folder"
-        return self.allowed("kimi", cwd)
+            return f"{'Kimi' if tool != OVERFLOW else 'DeepSeek'} requires an exact listed project folder"
+        return self.allowed(tool if tool in SANDBOXED else "kimi", cwd)
 
     def signed_in(self, tool):
+        if tool == OVERFLOW:
+            return os.access(self.deepseek["command"], os.X_OK)
         if tool == "kimi":
             return kimi_subscription(self.home)
         try:
@@ -1208,10 +1270,11 @@ class Offload:
                 if fallback and tool == "codex":
                     break
                 continue
-            readings = cached.pop(tool, None) or self.quota(tool)
+            # DeepSeek has no usage windows; its prepaid balance is checked in overflow_ready.
+            readings = {} if tool == OVERFLOW else cached.pop(tool, None) or self.quota(tool)
             if any(value is None for value in readings.values()):
                 say(describe(tool, readings))
-            if blocked(readings, self.buffers[tool]):
+            if tool != OVERFLOW and blocked(readings, self.buffers[tool]):
                 quota_refusal = True
                 codex_blocked |= tool == "codex"
                 refusals.append(describe(tool, readings))
@@ -1255,6 +1318,8 @@ class Offload:
             model = None
         if tool == "kimi" and model is None:
             model = "kimi-for-coding"
+        if tool == OVERFLOW and model not in DEEPSEEK_MODELS:
+            model = self.deepseek["model"]
         job.mkdir(mode=0o700)
         (job / "notes").mkdir(mode=0o700)
         (job / "notes/progress.md").touch(mode=0o600)
@@ -1273,7 +1338,7 @@ class Offload:
         save(job / "starting.json", start)
         result = dict(tool=tool, model=model or "default", start=now(), end=None, tokens=None, check=None,
                       stop_reason="running", cwd=str(cwd), root=str(root), base=start["head"],
-                      writable=opts.write, check_command=opts.check, sandboxed_check=tool == "kimi" or getattr(opts, "sandboxed_check", False), short=opts.short, parent=parent)
+                      writable=opts.write, check_command=opts.check, sandboxed_check=tool in SANDBOXED or getattr(opts, "sandboxed_check", False), short=opts.short, parent=parent)
         for filename in ("log", "stderr.log"):
             (job / filename).touch()
         save(job / "result.json", result)
@@ -1286,14 +1351,14 @@ class Offload:
             previous_note = (previous, prior)
         initial_notes = self.publish_notes(job, result.copy(), previous=previous_note)
         say(f"job {job.name} ({tool})")
-        args = arguments(tool, model, cwd, opts.write, job)
+        args = arguments(tool, model, cwd, opts.write, job, self.deepseek["command"])
         start_clock = time.monotonic()
         deadline = start_clock + SHORT if opts.short else None
         if tool == "codex" and not opts.write:
             note = ("Throughout the job emit standalone assistant messages starting with OFFLOAD PROGRESS "
                     "on its own line. The runner saves these to progress.md.")
         else:
-            path = "/run/offload/progress.md" if tool == "kimi" else str(job / "notes/progress.md")
+            path = "/run/offload/progress.md" if tool in SANDBOXED else str(job / "notes/progress.md")
             note = f"Update {json.dumps(path)} as you work, before starting each major step."
         if self.notes:
             note += " Shared progress should contain summary prose only. Omit the brief, paths, commands, output, and private data."
@@ -1305,7 +1370,7 @@ class Offload:
 
         def limits():
             readings = self.quota(tool)
-            if blocked(readings, self.buffers[tool], running=True):
+            if tool != OVERFLOW and blocked(readings, self.buffers[tool], running=True):
                 say(describe(tool, readings))
                 return "usage limit reached"
             if any(value is None for value in readings.values()):
@@ -1372,6 +1437,17 @@ class Offload:
                     return self.handoff(job.name, target, False, locked=True)
                 except Refusal as error:
                     say(str(error))
+            # Subscriptions first: DeepSeek (pay-per-use) finishes only when the other tool can't take over.
+            if handoff and tool != OVERFLOW:
+                if (reason := self.overflow_ready(cwd, root)) is None:
+                    say(f"{tool} reached its usage buffer and {target} can't take over; "
+                        "DeepSeek finishes the job (pay-per-use)")
+                    try:
+                        return self.handoff(job.name, OVERFLOW, False, locked=True)
+                    except Refusal as error:
+                        say(str(error))
+                elif self.deepseek["overflow"]:
+                    say(f"DeepSeek can't finish it: {reason}")
         return code if code >= 0 else 128 - code
 
     def handoff(self, job_id, target, yes, locked=False, short=False):
@@ -1589,7 +1665,7 @@ def main(argv):
     if argv[:1] == ["handoff"] and len(argv) > 1:
         parser.prog = "offload handoff"
         parser.add_argument("id")
-        parser.add_argument("--to", choices=TOOLS, required=True)
+        parser.add_argument("--to", choices=ALL_TOOLS, required=True)
         parser.add_argument("--yes", action="store_true")
         parser.add_argument("--short", action="store_true", help="limit the continuation to five minutes")
         opts = parser.parse_args(argv[1:])
@@ -1620,7 +1696,7 @@ def main(argv):
     parser.add_argument("-w", dest="write", action="store_true", help="allow edits in the project")
     parser.add_argument("-C", dest="directory", default=".")
     parser.add_argument("-m", dest="model")
-    parser.add_argument("--to", choices=(*TOOLS, "auto"))
+    parser.add_argument("--to", choices=(*ALL_TOOLS, "auto"))
     parser.add_argument("--short", action="store_true", help="limit this job to five minutes")
     parser.add_argument("--check", metavar="CMD")
     handoff = parser.add_mutually_exclusive_group()
@@ -1637,6 +1713,10 @@ def main(argv):
             print(describe(tool, readings))
             if tool == "codex":
                 print(describe_pace(tool, readings))
+        if app.deepseek["overflow"]:
+            balance = app.balance()
+            print("deepseek overflow: on, balance " + (f"${balance:.2f}" if balance is not None else "unknown")
+                  + f" (stops below ${app.deepseek['min_balance_usd']:.2f})")
         return 0
     if not opts.task:
         parser.error("a task is required")
