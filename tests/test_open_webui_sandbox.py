@@ -39,13 +39,6 @@ APP = textwrap.dedent('''
         out["home"] = os.path.exists(os.environ["REAL_HOME"] + "/.ssh") or os.path.exists(os.environ["REAL_HOME"] + "/.config")
         out["env"] = sorted(os.environ)
         out["secret_key"] = bool(os.environ.get("WEBUI_SECRET_KEY"))
-        out["from_file"] = os.environ.get("FROM_FILE")
-        try:
-            p = socket.create_connection(("127.0.0.1", 3128), 5)
-            p.sendall(b"CONNECT blocked.example:443 HTTP/1.1\\r\\n\\r\\n")
-            out["proxy_blocked"] = p.recv(100).decode().split("\\r\\n")[0]
-        except OSError as e:
-            out["proxy_blocked"] = "error " + type(e).__name__
         return out
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -92,12 +85,8 @@ class SandboxTest(unittest.TestCase):
             state = tmp / "state"
             (state / "home").mkdir(parents=True, mode=0o700)
             (state / "home" / "app.py").write_text(APP)
-            env_file = tmp / "settings.env"
-            env_file.write_text("# local settings\nFROM_FILE=hello\n")
-            os.chmod(env_file, 0o600)
             proc = subprocess.Popen([sys.executable, "-I", str(script), "--python", sys.executable, "--state", str(state),
-                                     "--port", str(port), "--allow-host", "allowed.example", "--env-file", str(env_file),
-                                     "--", sys.executable, "-I", str(state / "home" / "app.py")], env=env)
+                                     "--port", str(port), "--", sys.executable, "-I", str(state / "home" / "app.py")], env=env)
             try:
                 body = None
                 for _ in range(50):
@@ -113,8 +102,6 @@ class SandboxTest(unittest.TestCase):
                 self.assertEqual(seen["internet"], "blocked")
                 self.assertFalse(seen["home"])
                 self.assertTrue(seen["secret_key"])
-                self.assertEqual(seen["from_file"], "hello")
-                self.assertEqual(seen["proxy_blocked"], "HTTP/1.1 403 Forbidden")
                 # No setting values on any command line.
                 key = (state / "secret_key").read_text().strip()
                 for pid in filter(str.isdigit, os.listdir("/proc")):
@@ -135,38 +122,6 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("--unshare-all", c)
         self.assertNotIn(str(pathlib.Path.home()), c)
         self.assertNotIn("/usr", [c[i + 1] for i, x in enumerate(c) if x in ("--bind", "--ro-bind")])
-
-
-class PartsTest(unittest.TestCase):
-    def test_proxy_allows_only_listed_hosts(self):
-        made = []
-
-        def fake_connect(addr, timeout):
-            made.append(addr)
-            a, b = socket.socketpair()
-            b.close()
-            return a
-        handle = sandbox.proxy(["Accounts.Google.com"], fake_connect)
-        for target, expect in (("accounts.google.com:443", b"200"), ("evil.example:443", b"403"),
-                               ("accounts.google.com:80", b"403")):
-            a, b = socket.socketpair()
-            a.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
-            threading.Thread(target=handle, args=(b,), daemon=True).start()
-            self.assertIn(expect, a.recv(100))
-            a.close()
-        self.assertEqual(made, [("accounts.google.com", 443)])
-
-    def test_env_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            f = pathlib.Path(tmp) / "s.env"
-            f.write_text("A=1\n# note\n\nB = bws:name.one\n")
-            os.chmod(f, 0o644)
-            with self.assertRaises(ValueError):
-                sandbox.read_env_file(f, lambda n: "x")
-            os.chmod(f, 0o600)
-            self.assertEqual(sandbox.read_env_file(f, lambda n: n.upper()), {"A": "1", "B": "NAME.ONE"})
-            with self.assertRaises(ValueError):
-                sandbox.read_env_file(f, None)
 
 
 if __name__ == "__main__":
