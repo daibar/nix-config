@@ -11,8 +11,8 @@
 # It reads Kagi's result snippets, not whole pages, so the only site it can reach is kagi.com, through the
 # sandbox's HTTPS proxy (open-webui/sandbox.py --web-allow). (DuckDuckGo bot-checks this PC's searches.)
 # The API key is in Bitwarden Secrets Manager (agent-ops, kagi.api-key); write it to the secrets file with
-# `bws secret get <id> | jq -r '"KAGI_SEARCH_API_KEY=" + .value' > ~/.local/share/open-webui/secrets.env`
-# then `chmod 600` it. Without the file the page starts as before, and searches fail with a message.
+# `(umask 077; bws secret get <id> -o json | python3 -c 'import json,sys; print("KAGI_SEARCH_API_KEY=" +
+# json.load(sys.stdin)["value"])' > ~/.local/share/open-webui/secrets.env)`, which leaves it at mode 600. Without the file the page starts as before, and searches fail with a message.
 #
 # Its own login: the first account made is the admin; sign-up is off for everyone else. Code running, image
 # making, tools, outside AI providers, telemetry and update checks are all off. Its chats and
