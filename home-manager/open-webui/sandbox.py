@@ -6,13 +6,20 @@ it can't reach the internet. Links are made from outside:
 
 - inside 127.0.0.1:11434 -> Ollama on this PC (127.0.0.1:11434), and nothing else;
 - this PC's 127.0.0.1:PORT -> the page inside. Windows passes localhost to WSL, and Tailscale on Windows
-  serves that port to the owner's own devices only (`tailscale serve`, tailnet only).
+  serves that port to the owner's own devices only (`tailscale serve`, tailnet only);
+- with --web-allow, inside 127.0.0.1:3128 -> a small proxy outside that only opens HTTPS tunnels (CONNECT, port
+  443) to the listed sites and their subdomains, and only when every address they resolve to is public: never
+  this PC, the home network or the tailnet. Web search uses it; everything else still has no way out.
 
-Usage: sandbox.py --python PY --state DIR --port PORT -- COMMAND...
+Usage: sandbox.py --python PY --state DIR --port PORT [--web-allow "site site"] [--secrets FILE] -- COMMAND...
+
+--secrets names a NAME=VALUE file (such as a search API key) that is read outside the sandbox, must be readable
+only by this user, and goes in through the same pipe as the settings. The file itself is not in the sandbox.
 
 Environment variables named in SANDBOX_KEEP (space-separated) are passed in; everything else is cleared.
 Settings go in through a pipe, never the command line, so they don't show in the process list.
 """
+import ipaddress
 import json
 import os
 import pathlib
@@ -25,6 +32,7 @@ import sys
 import threading
 
 OLLAMA = ("127.0.0.1", 11434)
+PROXY = ("127.0.0.1", 3128)
 INSIDE = "/run/sandbox.py"
 SETTINGS = "/run/settings.json"
 ETC = ("/etc/localtime", "/etc/passwd", "/etc/group", "/etc/hosts", "/etc/nsswitch.conf")
@@ -68,6 +76,40 @@ def joiner(connect):
     return handle
 
 
+def web_proxy(allow):
+    """A handler for one proxy connection: CONNECT to an allowed site on 443, to a public address, or nothing."""
+    allow = [a.lower().strip(".") for a in allow]
+
+    def refuse(conn, why):
+        print(f"web proxy: refused ({why})", file=sys.stderr, flush=True)
+        conn.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        conn.close()
+
+    def handle(conn):
+        conn.settimeout(15)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            data = conn.recv(4096)
+            if not data or len(head) > 16384:
+                return conn.close()
+            head += data
+        method, target = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")[:2]
+        host, _, port = target.rpartition(":")
+        host = host.strip("[]").lower().rstrip(".")
+        if method != "CONNECT" or port != "443":
+            return refuse(conn, "only HTTPS tunnels")
+        if not any(host == a or host.endswith("." + a) for a in allow):
+            return refuse(conn, "site not allowed")
+        addrs = {info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+        if not addrs or not all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addrs):
+            return refuse(conn, "not a public address")
+        other = socket.create_connection((sorted(addrs)[0], 443), 10)   # the checked address, not a new lookup
+        conn.settimeout(None)
+        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        pump(conn, other)
+    return handle
+
+
 def unix_listener(path):
     path = pathlib.Path(path)
     path.unlink(missing_ok=True)
@@ -96,6 +138,17 @@ def secret_key(state):
 
 
 
+def read_secrets(path):
+    """NAME=VALUE lines from a file only this user can read; a missing file means none."""
+    if not path.exists():
+        print(f"sandbox: no secrets file at {path}; starting without it", file=sys.stderr, flush=True)
+        return {}
+    if path.stat().st_mode & 0o077:
+        raise SystemExit(f"sandbox: {path} must be readable only by its owner (chmod 600)")
+    pairs = (line.split("=", 1) for line in path.read_text().splitlines() if "=" in line and not line.startswith("#"))
+    return {k.strip(): v.strip() for k, v in pairs}
+
+
 def command(python, state, cmd, settings_fd):
     """The bwrap command line. No setting values in it: they arrive through settings_fd."""
     run = state / "run"
@@ -115,6 +168,8 @@ def inside(run, cmd):
     serve(socket.create_server(OLLAMA), joiner(lambda: unix_client(run / "ollama.sock")))
     port = int(settings["PORT"])
     serve(unix_listener(run / "web.sock"), joiner(lambda: socket.create_connection(("127.0.0.1", port), 10)))
+    if (run / "proxy.sock").exists():
+        serve(socket.create_server(PROXY), joiner(lambda: unix_client(run / "proxy.sock")))
     child = subprocess.Popen(cmd, env=settings)
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())
     return child.wait()
@@ -133,7 +188,15 @@ def main(argv):
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env |= {"HOME": str(state / "home"), "DATA_DIR": str(state / "data"), "PORT": str(port), "HOST": "127.0.0.1",
             "TMPDIR": "/tmp", "WEBUI_SECRET_KEY": secret_key(state), "OLLAMA_BASE_URL": "http://127.0.0.1:11434"}
+    if "--secrets" in opts:
+        env |= read_secrets(pathlib.Path(opts["--secrets"]))
     run = state / "run"
+    (run / "proxy.sock").unlink(missing_ok=True)
+    allow = opts.get("--web-allow", "").split()
+    if allow:
+        serve(unix_listener(run / "proxy.sock"), web_proxy(allow))
+        proxy = f"http://{PROXY[0]}:{PROXY[1]}"
+        env |= {"HTTPS_PROXY": proxy, "https_proxy": proxy, "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
 
     serve(unix_listener(run / "ollama.sock"), joiner(lambda: socket.create_connection(OLLAMA, 10)))
     serve(socket.create_server(("127.0.0.1", port)), joiner(lambda: unix_client(run / "web.sock")))
