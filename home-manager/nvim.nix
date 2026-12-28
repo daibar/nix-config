@@ -1,9 +1,16 @@
 { config, pkgs, lib, unstable, ... }:
 let
   # Link straight to the repo (not the nix store) so lazy.nvim can write
-  # lazy-lock.json and init.lua edits apply without a switch.
+  # lazy-lock.json and init.lua edits apply without a switch. Machines
+  # without the checkout (Desk) set terminal.nvimLiveLink = false to get
+  # the store copy instead.
+  cfg = config.terminal;
   nvimDir = "${config.home.homeDirectory}/nix-config/home-manager/nvim";
   link = config.lib.file.mkOutOfStoreSymlink;
+  nvimSource = name:
+    if cfg.nvimLiveLink
+    then link "${nvimDir}/${name}"
+    else ./nvim/${name};
 
   # nvim-lspconfig server name -> packages it needs. init.lua enables every
   # server listed here; per-server settings stay in init.lua.
@@ -30,9 +37,21 @@ let
   };
   luaList = xs: "{ " + lib.concatMapStringsSep ", " (x: ''"${x}"'') xs + " }";
 in {
-  xdg.configFile = {
-    "nvim/init.lua".source = link "${nvimDir}/init.lua";
+  # Without the live link (Desk), lazy.nvim still needs a writable lock file:
+  # start from the repo's copy and let it change locally from there.
+  home.activation.nvimLazyLock = lib.mkIf (!cfg.nvimLiveLink)
+    (lib.hm.dag.entryAfter [ "linkGeneration" ] ''
+      lock="${config.xdg.configHome}/nvim/lazy-lock.json"
+      if [ ! -e "$lock" ] || [ -L "$lock" ]; then
+        rm -f "$lock"
+        install -D -m 644 ${./nvim/lazy-lock.json} "$lock"
+      fi
+    '');
+
+  xdg.configFile = lib.optionalAttrs cfg.nvimLiveLink {
     "nvim/lazy-lock.json".source = link "${nvimDir}/lazy-lock.json";
+  } // {
+    "nvim/init.lua".source = nvimSource "init.lua";
 
     # Values from nix (store paths, server lists) for init.lua to read
     "nvim/lua/nix_env.lua".text = ''

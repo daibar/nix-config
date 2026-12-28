@@ -38,6 +38,11 @@
   } @ inputs: let
     inherit (self) outputs;
   in {
+    # Importable home-manager module with the full terminal setup
+    # (zsh, git, gh, atuin, neovim, nvim, tmux). Desk machines import this
+    # for their `desk` user with `terminal.signInsOff = true`.
+    homeManagerModules.terminal = import ./home-manager/terminal.nix;
+
     # NixOS configuration entrypoint
     # Available through 'nixos-rebuild --flake .#your-hostname'
     nixosConfigurations = {
