@@ -11,7 +11,12 @@ it can't reach the internet. Links are made from outside:
   443) to the listed sites and their subdomains, and only when every address they resolve to is public: never
   this PC, the home network or the tailnet. Web search uses it; everything else still has no way out.
 
-Usage: sandbox.py --python PY --state DIR --port PORT [--web-allow "site site"] [--secrets FILE] -- COMMAND...
+Usage: sandbox.py --python PY --state DIR --port PORT [--web-allow "site site"] [--web-daily-cap N]
+                  [--secrets FILE] -- COMMAND...
+
+--web-daily-cap N refuses tunnels after N in one day (this PC's local date), counted in STATE/web-count.json so a
+restart doesn't reset it. Kagi bills per search and Open WebUI opens a new connection for each, so this caps
+the searches a day.
 
 --secrets names a NAME=VALUE file (such as a search API key) that is read outside the sandbox, must be readable
 only by this user, and goes in through the same pipe as the settings. The file itself is not in the sandbox.
@@ -30,6 +35,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 OLLAMA = ("127.0.0.1", 11434)
 PROXY = ("127.0.0.1", 3128)
@@ -76,9 +82,26 @@ def joiner(connect):
     return handle
 
 
-def web_proxy(allow):
+def web_proxy(allow, cap=None, count_file=None):
     """A handler for one proxy connection: CONNECT to an allowed site on 443, to a public address, or nothing."""
     allow = [a.lower().strip(".") for a in allow]
+    lock = threading.Lock()
+
+    def take_one():
+        """Count one tunnel for today; False once today's cap is used up."""
+        if cap is None:
+            return True
+        with lock:
+            today = time.strftime("%Y-%m-%d")
+            try:
+                seen = json.loads(count_file.read_text())
+            except (OSError, ValueError):
+                seen = {}
+            n = seen.get("n", 0) if seen.get("day") == today else 0
+            if n >= cap:
+                return False
+            count_file.write_text(json.dumps({"day": today, "n": n + 1}))
+            return True
 
     def refuse(conn, why):
         print(f"web proxy: refused ({why})", file=sys.stderr, flush=True)
@@ -103,7 +126,17 @@ def web_proxy(allow):
         addrs = {info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
         if not addrs or not all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addrs):
             return refuse(conn, "not a public address")
-        other = socket.create_connection((sorted(addrs)[0], 443), 10)   # the checked address, not a new lookup
+        if not take_one():
+            return refuse(conn, f"today's cap of {cap} searches is used up")
+        other = None
+        for addr in sorted(addrs, key=lambda a: (":" in a, a)):   # IPv4 first; only the checked addresses
+            try:
+                other = socket.create_connection((addr, 443), 10)
+                break
+            except OSError:
+                continue
+        if other is None:
+            return refuse(conn, "could not connect")
         conn.settimeout(None)
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         pump(conn, other)
@@ -194,7 +227,8 @@ def main(argv):
     (run / "proxy.sock").unlink(missing_ok=True)
     allow = opts.get("--web-allow", "").split()
     if allow:
-        serve(unix_listener(run / "proxy.sock"), web_proxy(allow))
+        cap = int(opts["--web-daily-cap"]) if "--web-daily-cap" in opts else None
+        serve(unix_listener(run / "proxy.sock"), web_proxy(allow, cap, state / "web-count.json"))
         proxy = f"http://{PROXY[0]}:{PROXY[1]}"
         env |= {"HTTPS_PROXY": proxy, "https_proxy": proxy, "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
 
