@@ -4,4 +4,6 @@
 { ... }: {
   imports = [ "${import ./barkeep.nix}/nix/quarantine.nix" ];
   barkeep.quarantine.releaseDir = "/mnt/c/Users/mrdba/Downloads/Quarantine released";
+  # Read-only viewer for released files on 127.0.0.1:8095; Tailscale on Windows serves it to the tailnet only.
+  barkeep.quarantine.viewer.enable = true;
 }
