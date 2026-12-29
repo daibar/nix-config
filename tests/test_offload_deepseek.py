@@ -123,6 +123,28 @@ class DeepSeek(base.Jobs):
         (self.home / "deepseek-balance").write_text("0.50")
         self.assertIn("below $1.00", self.app.overflow_ready(self.project, self.project) or "")
 
+    def test_starts_jobs_only_while_the_lean_lasts_and_kimi_is_out(self):
+        out = self.good["kimi"] | {"monthly": (81, "tomorrow")}
+        now = offload.dt.datetime.now(offload.dt.timezone.utc)
+        day = offload.dt.timedelta(days=1)
+        for until, kimi, balance, folder, expected in (
+                (now + day, out, "4.99", True, "deepseek"), (now - day, out, "4.99", True, "codex"),
+                (None, out, "4.99", True, "codex"), (now + day, self.good["kimi"], "4.99", True, "kimi"),
+                (now + day, out, "0.50", True, "codex"), (now + day, out, "4.99", False, "codex")):
+            with self.subTest(until=until, balance=balance, folder=folder, expected=expected):
+                self.app.lean_until = until
+                self.app.config["kimi_projects"] = [str(self.project)] if folder else []
+                (self.home / "deepseek-balance").write_text(balance)
+                with patch.object(self.app, "quota", side_effect=lambda name: kimi if name == "kimi" else self.good[name]):
+                    chosen = self.app.select("auto", self.project, False, cwd=self.project, selection={}, bias=True)
+                self.assertEqual(chosen, expected)
+        self.app.lean_until = now + day
+        self.app.config["kimi_projects"] = [str(self.project)]
+        (self.home / "deepseek-balance").write_text("4.99")
+        with patch.object(self.app, "quota", side_effect=lambda name: out if name == "kimi" else self.good[name]):
+            self.assertEqual(self.start(self.opts(None, handoff=None)), 0)
+        self.assertEqual([c["model"] for c in self.calls()], ["deepseek/deepseek-flash"])
+
     def test_never_chosen_at_start_and_settings_checked(self):
         with patch.object(self.app, "quota", side_effect=self.good.get):
             self.assertEqual(self.start(self.opts(None, handoff=None)), 0)
@@ -134,6 +156,9 @@ class DeepSeek(base.Jobs):
         config = self.home / ".config/offload/config.json"
         config.write_text(json.dumps({"deepseek": {"overflow": True, "model": "gpt"}}))
         with self.assertRaisesRegex(offload.Refusal, "deepseek"):
+            offload.Offload()
+        config.write_text(json.dumps({"deepseek": {"start_until": "2027-01-18"}}))
+        with self.assertRaisesRegex(offload.Refusal, "time zone"):
             offload.Offload()
         config.write_text(json.dumps({"deepseek": {"overflow": "yes"}}))
         with self.assertRaisesRegex(offload.Refusal, "deepseek"):

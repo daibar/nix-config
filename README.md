@@ -87,6 +87,10 @@ Omit `kimi_projects` to keep Kimi disabled in every project.
 }
 ```
 
+Kimi jobs use K3.2 Flash (`k3.2-flash`) unless `--model` says otherwise. When Kimi is at its buffer, DeepSeek can start
+jobs in Kimi's folders until a set time: `"deepseek": {"overflow": true, "start_until": "2027-01-18T20:00:00+00:00"}`.
+It keeps the same sandbox, folders and balance floor; after that time, or without the setting, Codex takes those jobs.
+
 Use `--short` for a Kimi job or handoff when its quota is unknown. The agent
 gets five minutes. `--check` can trigger up to three repair attempts. It
 runs on the host, except for a project that Kimi worked on in this job or the one before a handoff: there it

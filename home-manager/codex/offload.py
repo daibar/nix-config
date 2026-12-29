@@ -29,7 +29,8 @@ import xml.etree.ElementTree as ET
 
 TOOLS = ("codex", "kimi")
 # DeepSeek (pay-per-use API, owner-approved exception) is overflow only: it finishes a job when Codex or
-# Kimi stop at their usage buffer, only in Kimi's folders and in the same sandbox. Never chosen at start.
+# Kimi stop at their usage buffer, only in Kimi's folders and in the same sandbox. It starts a job only until
+# deepseek.start_until (owner, 2026-12-29), when Kimi is at its buffer in a folder where Kimi comes first.
 OVERFLOW = "deepseek"
 ALL_TOOLS = (*TOOLS, OVERFLOW)
 SANDBOXED = ("kimi", OVERFLOW)
@@ -38,7 +39,8 @@ WINDOWS = {"codex": ("5h", "weekly"), "kimi": ("5h", "weekly", "monthly", "month
 DEFAULT = {"5h": 80, "weekly": 85, "monthly": 80, "stop": 95}
 POLL = 30
 SHORT = 300
-KIMI_MODELS = {"kimi-for-coding", "k3", "k3.1-pro"}
+KIMI_DEFAULT = "k3.2-flash"  # kimi-for-coding (K2.8 Preview) retires 2027-01-12
+KIMI_MODELS = {KIMI_DEFAULT, "kimi-for-coding", "k3", "k3.1-pro"}
 AUTH = ['-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"']
 
 
@@ -1144,10 +1146,18 @@ class Offload:
         if not isinstance(deepseek, dict):
             raise Refusal("deepseek must be an object")
         self.deepseek = {"overflow": False, "command": "~/.local/state/deepseek/run.sh",
-                         "model": "deepseek-flash", "min_balance_usd": 1.0} | deepseek
+                         "model": "deepseek-flash", "min_balance_usd": 1.0, "start_until": None} | deepseek
         if (type(self.deepseek["overflow"]) is not bool or self.deepseek["model"] not in DEEPSEEK_MODELS
                 or not isinstance(self.deepseek["min_balance_usd"], (int, float))):
             raise Refusal("invalid deepseek settings")
+        self.lean_until = None
+        if self.deepseek["start_until"] is not None:
+            try:
+                self.lean_until = dt.datetime.fromisoformat(self.deepseek["start_until"])
+            except (TypeError, ValueError):
+                pass
+            if self.lean_until is None or self.lean_until.tzinfo is None:
+                raise Refusal("deepseek.start_until must be a date and time with a time zone")
         self.deepseek["command"] = str(Path(self.deepseek["command"]).expanduser())
 
     def publish_notes(self, job, result, prior_worker=None, wait=False, previous=None):
@@ -1278,6 +1288,13 @@ class Offload:
                 quota_refusal = True
                 codex_blocked |= tool == "codex"
                 refusals.append(describe(tool, readings))
+                if tool == "kimi" and biased and self.lean_until and dt.datetime.now(dt.timezone.utc) < self.lean_until:
+                    if (reason := self.overflow_ready(cwd or root, root)) is None:
+                        say(f"Kimi is at its buffer; DeepSeek starts this job (until {self.lean_until:%Y-%m-%d}, pay-per-use)")
+                        if selection is not None:
+                            selection.update(switched=False, pace=False)
+                        return OVERFLOW
+                    say(f"DeepSeek can't start it: {reason}")
             elif tool == "kimi" and not short and any(value is None for value in readings.values()):
                 quota_refusal = True
                 refusals.append(f"{describe(tool, readings)}; Kimi requires --short when quota is unknown")
@@ -1317,7 +1334,7 @@ class Offload:
         if (target == "auto" or fallback) and model and (model in KIMI_MODELS) != (tool == "kimi"):
             model = None
         if tool == "kimi" and model is None:
-            model = "kimi-for-coding"
+            model = KIMI_DEFAULT
         if tool == OVERFLOW and model not in DEEPSEEK_MODELS:
             model = self.deepseek["model"]
         job.mkdir(mode=0o700)
