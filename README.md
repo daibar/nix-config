@@ -53,7 +53,7 @@ note: use -b backup flag as necessary
 `$ chsh -s $(which zsh)`
 
 ## Work Mac
-`daibar@work-mac` installs the shared setup only: terminal, Neovim, tmux and the data tools. No games, no Codex or
+`daibar@work-mac` installs the shared setup only: terminal, Neovim, tmux and the data tools (sqlit, visidata, posting). No games, no Codex or
 `offload`, no personal git address, and shell history isn't synced.
 
 1) Clone this repo to `~/nix-config`. If the Mac's account isn't `daibar`, change `home.username` in
