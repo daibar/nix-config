@@ -2,7 +2,10 @@
 
 Home-manager and NixOS config. This repo is **public**: no secrets, private hostnames or personal details.
 
-- `home-manager/home.nix` is the entry point; each tool with real config has its own file next to it.
+- `home-manager/home.nix` is the entry point for the owner's machines: `shared.nix` (every machine) plus
+  `personal.nix` (games, Codex, `offload`). Each tool with real config has its own file next to it.
+- `home-manager/work-mac.nix` is the work Mac: `shared.nix` only. Personal tools never go in `shared.nix`, and nothing
+  about work (names, addresses, repos) goes anywhere in this repo.
 - It's written for the Mac (`daibar@mac`). Other machines import `home.nix` directly from their own
   flake and pass only `pkgs` and `unstable`, so modules can't rely on `inputs`; see `gdice.nix`.
 - `nixpkgs` is pinned to 23.05. Take newer packages from `unstable`. Don't bump pins as a side effect.

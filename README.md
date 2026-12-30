@@ -52,6 +52,17 @@ note: use -b backup flag as necessary
 4) Set zsh as default shell:
 `$ chsh -s $(which zsh)`
 
+## Work Mac
+`daibar@work-mac` installs the shared setup only: terminal, Neovim, tmux and the data tools. No games, no Codex or
+`offload`, no personal git address, and shell history isn't synced.
+
+1) Clone this repo to `~/nix-config`. If the Mac's account isn't `daibar`, change `home.username` in
+`home-manager/work-mac.nix`
+2) Set the work name and email. They stay in a file on that Mac, never in this public repo:
+`$ git config --file ~/.config/git/work user.name "Your Name"`
+`$ git config --file ~/.config/git/work user.email "you@work.example"`
+3) `$ home-manager switch -b backup --flake .#daibar@work-mac`
+
 ## Tips:
 Always commit your changes before using switch.  If you have uncommitted changes they won't be found during install!
 
