@@ -54,6 +54,15 @@ in {
       '';
     };
 
+    gitIdentity = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Commit with the owner's personal name and email. The work Mac turns
+        this off and sets its own in a local file (work-mac.nix).
+      '';
+    };
+
     nvimLiveLink = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -115,7 +124,7 @@ in {
 
     programs.git = {
       enable = true;
-    } // gitIdentity;
+    } // lib.optionalAttrs cfg.gitIdentity gitIdentity;
 
     # GitHub CLI; also acts as git's credential helper for github.com,
     # so HTTPS clones of private repos use the `gh auth login` token.

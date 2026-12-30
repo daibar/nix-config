@@ -37,7 +37,18 @@
     ...
   } @ inputs: let
     inherit (self) outputs;
-  in {
+
+    # The work Mac: home-manager switch --flake .#daibar@work-mac
+    # Shared setup only, see home-manager/work-mac.nix.
+    workMac.homeConfigurations."daibar@work-mac" = home-manager.lib.homeManagerConfiguration {
+      pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+      extraSpecialArgs.unstable = import nixpkgs-unstable {
+        system = "aarch64-darwin";
+        config.allowUnfree = true;
+      };
+      modules = [./home-manager/work-mac.nix];
+    };
+  in nixpkgs.lib.recursiveUpdate workMac {
     # Importable home-manager module with the full terminal setup
     # (zsh, git, gh, atuin, neovim, nvim, tmux). Desk machines import this
     # for their `desk` user with `terminal.signInsOff = true`.
