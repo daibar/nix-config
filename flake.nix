@@ -7,6 +7,10 @@
     # Newer packages (neovim stack, uv, visidata) without moving the main pin
     nixpkgs-unstable.url = "github:nixos/nixpkgs/nixpkgs-unstable";
 
+    # The server config in nixos/ (the main pin above no longer gets security updates).
+    # Move to a newer release before this one ends; update with: nix flake update nixpkgs-server
+    nixpkgs-server.url = "github:nixos/nixpkgs/nixos-26.11";
+
     # Home manager
     home-manager.url = "github:nix-community/home-manager/release-23.05";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
@@ -33,6 +37,7 @@
     self,
     nixpkgs,
     nixpkgs-unstable,
+    nixpkgs-server,
     home-manager,
     ...
   } @ inputs: let
@@ -54,15 +59,11 @@
     # for their `desk` user with `terminal.signInsOff = true`.
     homeManagerModules.terminal = import ./home-manager/terminal.nix;
 
-    # NixOS configuration entrypoint
-    # Available through 'nixos-rebuild --flake .#your-hostname'
-    nixosConfigurations = {
-      # FIXME replace with your hostname
-      home = nixpkgs.lib.nixosSystem {
-        specialArgs = {inherit inputs outputs;};
-        # > Our main nixos configuration file <
-        modules = [./nixos/configuration.nix];
-      };
+    # A small server to start from, see "Install on a server" in the README:
+    # nixos-rebuild switch --flake .#server
+    nixosConfigurations.server = nixpkgs-server.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [./nixos/configuration.nix];
     };
 
     # Standalone home-manager configuration entrypoint
