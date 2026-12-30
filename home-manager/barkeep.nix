@@ -4,5 +4,5 @@
 builtins.fetchGit {
   url = "https://github.com/daibar/barkeep";
   ref = "main";
-  rev = "293c7f6c412c7ce994e011dc56b73d03c2b827f5";
+  rev = "64044c43c6a93f14ab91a5ff33b07afc9ea258ca";
 }
