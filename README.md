@@ -1,55 +1,39 @@
 # Nix Configuration
 
 ## Project Structure
-* home-manager:
-    * home.nix
-    * etc...
-* flake.lock
-* flake.nix
-* nixos:
-   * configuration.nix
-   * hardware-configuration.nix (this can/should be generated and copied over for specific server)
-   * networking.nix
+* `flake.nix`, `flake.lock`: the profiles below and the pinned versions
+* `home-manager/`:
+    * `shared.nix`: what every machine gets (terminal, data tools, a few packages)
+    * `personal.nix`: games, Codex and `offload`, for the owner's own machines only
+    * `home.nix`: the owner's machines, `shared.nix` plus `personal.nix`
+    * `work-mac.nix`: the work Mac, `shared.nix` only
+    * `terminal.nix` (zsh, git, gh, atuin, Neovim, tmux) and `tui.nix` (posting, sqlit, visidata), both part of `shared.nix`
+    * one file per tool for the rest. `kimi.nix`, `opencode.nix`, `ollama.nix` and `open-webui.nix` are optional: a Linux
+      machine that wants one imports it next to `home.nix`
+* `nixos/`: an old server config, see the warning under [Install on a server](#install-on-a-server)
+* `tests/`: tests for `offload` and the sandboxes
 
-## Install on Digital Ocean Droplot or other VM
-https://github.com/elitak/nixos-infect
+### Which machine uses what
+| Machine | Uses | How it's installed |
+| --- | --- | --- |
+| Personal Mac | `daibar@mac` (`home.nix`) | from this repo, see [Home Manager](#home-manager) |
+| Work Mac | `daibar@work-mac` (`work-mac.nix`) | from this repo, see [Work Mac](#work-mac) |
+| WSL desktop | `home.nix` plus the optional files it wants | from its own copy of this repo, where its profile is kept |
+| agent-box, term-box | `home.nix`, plus their own additions | from their own repos, which import it |
+| Desk machines | `terminal.nix` only | from their own repo, which imports it |
 
-Check distro/version for compatibility
-
-1) Setup ssh access with root
-2) `> export doNetConf=y`
-3) `> curl https://raw.githubusercontent.com/elitak/nixos-infect/master/nixos-infect | NIX_CHANNEL=nixos-22.11 bash -x`
-note: ignore warnings about script not supported being run 
-4) Clone nix-config git repo in root home
-5) Copy `hardware-configuration.nix` and `networking.nix` to target nix-config for consistency
-note: you may need to generate `hardware-configuration.nix` again with the `nixos-generate-config` command.
-delete the old file if necessary.
-
-
-6) Build or rebuild after making changes
-`$ sudo nixos-rebuild switch --flake .#{hostname}`
-note: unsure why network-addresses-eth0.service may fail.  just run it again
-
-7) Copy nix-config to new user home directory
-`$ cp -r nix-config /home/daibar/`
-
-8) Set password for newly created users from root or sudo
-`$ passwd {username}`
-
-9) Log into target user (i.e. daibar)
-`$ su - daibar`
-
-10) Follow Home Manager instructions
+Merging here changes no machine. Each one changes when it's switched, or when its own lock file is updated.
 
 ## Home Manager
-1) Navigate to `~/nix-config`
-2) Update `flake.nix` and `home-manager/home.nix` as directed in comments
-3) Run the following commands while in nixos-config folder:
-`$ home-manager --flake . switch`
-or
-`$ home-manager switch --flake .#{username}@{hostname}`
-note: use -b backup flag as necessary
-4) Set zsh as default shell:
+For the work Mac, follow [Work Mac](#work-mac) instead. The Linux machines have their own setup, see the table above.
+
+1) Clone this repo to `~/nix-config` (Neovim's config links to that folder) and go there
+2) Switch to the machine's profile:
+`$ home-manager switch -b backup --flake .#daibar@mac`
+`-b backup` keeps a copy of any file it would replace.
+The first time, `home-manager` isn't installed yet, so run it through Nix:
+`$ nix --extra-experimental-features "nix-command flakes" run github:nix-community/home-manager/release-23.05 -- switch -b backup --flake .#daibar@mac`
+3) Set zsh as default shell:
 `$ chsh -s $(which zsh)`
 
 ## Work Mac
@@ -62,9 +46,39 @@ note: use -b backup flag as necessary
 `$ git config --file ~/.config/git/work user.name "Your Name"`
 `$ git config --file ~/.config/git/work user.email "you@work.example"`
 3) `$ home-manager switch -b backup --flake .#daibar@work-mac`
+The first time, use the longer command under [Home Manager](#home-manager), with this profile's name.
 
 ## Tips:
 Always commit your changes before using switch.  If you have uncommitted changes they won't be found during install!
+
+## Install on a server
+> [!WARNING]
+> **Don't put the config in `nixos/` on a server as it is.** It allows root login and password login over SSH, and creates
+> the user `daibar` with the password `password`, which anyone can read here. If a server was ever installed from it,
+> run `passwd daibar` there and turn off password login.
+>
+> It's also from one old server: `networking.nix` and `hardware-configuration.nix` hold that machine's settings, and
+> it's pinned to NixOS 23.05, which no longer gets security updates. Newer servers have their own repos.
+
+If you do want to start from it, for a DigitalOcean droplet or another VM, using
+[nixos-infect](https://github.com/elitak/nixos-infect) (check there that your distro is supported):
+
+1) Set up SSH access as root, with a key
+2) Turn the server into NixOS. Use the same release as `nixpkgs` in `flake.nix`, or move both to a supported one:
+`# export doNetConf=y`
+`# curl https://raw.githubusercontent.com/elitak/nixos-infect/master/nixos-infect | NIX_CHANNEL=nixos-23.05 bash -x`
+3) Clone this repo on the server (`nix-shell -p git` if git is missing, and stay in that shell), then replace `nixos/hardware-configuration.nix` and `nixos/networking.nix` with the ones
+in `/etc/nixos`. If the first is missing, `nixos-generate-config` makes it
+4) **Before the first build**, edit `nixos/configuration.nix`:
+    * put your SSH public key in `openssh.authorizedKeys.keys`, or you'll be locked out
+    * remove `initialPassword`
+    * set `PermitRootLogin = "no"` and `PasswordAuthentication = false`
+    * set `networking.hostName`
+5) Build it. The profile is called `home`:
+`# nixos-rebuild switch --flake .#home`
+If `network-addresses-eth0.service` fails, run it again
+6) Set the user's password, which `sudo` needs: `# passwd daibar`
+7) Check in a second terminal that you can sign in as `daibar` with your key before you close the root session
 
 ## Offload jobs
 
