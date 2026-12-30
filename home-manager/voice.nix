@@ -4,4 +4,5 @@
 { ... }: {
   imports = [ "${import ./barkeep.nix}/nix/voice.nix" ];
   barkeep.voice.enable = true;
+  barkeep.voice.tcpPort = 3131; # for Barkeep on Desk, shared on the tailnet only (tailscale serve --tcp 3131)
 }
