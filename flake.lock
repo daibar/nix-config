@@ -69,6 +69,22 @@
         "type": "github"
       }
     },
+    "nixpkgs-server": {
+      "locked": {
+        "lastModified": 1798525466,
+        "narHash": "sha256-AV/dLwfn0HGrHFC0+CuFF8jTvdygZOooMIMN8dcycwc=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "2b3e32f383b898dd2d63f0133062d3f176925674",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixos-26.11",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "nixpkgs-unstable": {
       "locked": {
         "lastModified": 1793826729,
@@ -91,6 +107,7 @@
         "go-the-tarot": "go-the-tarot",
         "home-manager": "home-manager",
         "nixpkgs": "nixpkgs",
+        "nixpkgs-server": "nixpkgs-server",
         "nixpkgs-unstable": "nixpkgs-unstable"
       }
     }

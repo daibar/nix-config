@@ -10,7 +10,7 @@
     * `terminal.nix` (zsh, git, gh, atuin, Neovim, tmux) and `tui.nix` (posting, sqlit, visidata), both part of `shared.nix`
     * one file per tool for the rest. `kimi.nix`, `opencode.nix`, `ollama.nix` and `open-webui.nix` are optional: a Linux
       machine that wants one imports it next to `home.nix`
-* `nixos/`: an old server config, see the warning under [Install on a server](#install-on-a-server)
+* `nixos/`: a small server to start from, see [Install on a server](#install-on-a-server)
 * `tests/`: tests for `offload` and the sandboxes
 
 ### Which machine uses what
@@ -52,33 +52,32 @@ The first time, use the longer command under [Home Manager](#home-manager), with
 Always commit your changes before using switch.  If you have uncommitted changes they won't be found during install!
 
 ## Install on a server
-> [!WARNING]
-> **Don't put the config in `nixos/` on a server as it is.** It allows root login and password login over SSH, and creates
-> the user `daibar` with the password `password`, which anyone can read here. If a server was ever installed from it,
-> run `passwd daibar` there and turn off password login.
->
-> It's also from one old server: `networking.nix` and `hardware-configuration.nix` hold that machine's settings, and
-> it's pinned to NixOS 23.05, which no longer gets security updates. Newer servers have their own repos.
+`nixos/configuration.nix` is a small NixOS 26.11 server to start from: sign-in with an SSH key only, no root login, no
+preset password, and only port 22 open. No machine uses it as it is.
 
-If you do want to start from it, for a DigitalOcean droplet or another VM, using
-[nixos-infect](https://github.com/elitak/nixos-infect) (check there that your distro is supported):
+> [!WARNING]
+> Until December 2026 this config allowed root and password login, with the public password `password` for `daibar`. If a
+> server was ever installed from it, run `passwd daibar` there and turn off root and password login.
+
+For a DigitalOcean droplet or another VM, using [nixos-infect](https://github.com/elitak/nixos-infect) (check there that
+your distro is supported):
 
 1) Set up SSH access as root, with a key
-2) Turn the server into NixOS. Use the same release as `nixpkgs` in `flake.nix`, or move both to a supported one:
+2) Turn the server into NixOS, with the same release as `nixpkgs-server` in `flake.nix`:
 `# export doNetConf=y`
-`# curl https://raw.githubusercontent.com/elitak/nixos-infect/master/nixos-infect | NIX_CHANNEL=nixos-23.05 bash -x`
-3) Clone this repo on the server (`nix-shell -p git` if git is missing, and stay in that shell), then replace `nixos/hardware-configuration.nix` and `nixos/networking.nix` with the ones
-in `/etc/nixos`. If the first is missing, `nixos-generate-config` makes it
-4) **Before the first build**, edit `nixos/configuration.nix`:
-    * put your SSH public key in `openssh.authorizedKeys.keys`, or you'll be locked out
-    * remove `initialPassword`
-    * set `PermitRootLogin = "no"` and `PasswordAuthentication = false`
-    * set `networking.hostName`
-5) Build it. The profile is called `home`:
-`# nixos-rebuild switch --flake .#home`
+`# curl https://raw.githubusercontent.com/elitak/nixos-infect/master/nixos-infect | NIX_CHANNEL=nixos-26.11 bash -x`
+3) Clone this repo on the server (`nix-shell -p git` if git is missing, and stay in that shell). Copy
+`hardware-configuration.nix` and `networking.nix` from `/etc/nixos` into its `nixos/` folder
+4) If the server has no IPv6, delete the parts of `networking.nix` with an empty address (`address = "";`), or the build
+stops with "malformed characters for IPv6 address"
+5) In `nixos/configuration.nix`, put your SSH public key in `openssh.authorizedKeys.keys` and set `networking.hostName`.
+The build stops if there's no key
+6) `# git add nixos`, because Nix only sees files git knows about. Don't push them: this repo is public
+7) Build it: `# nixos-rebuild switch --flake .#server`
 If `network-addresses-eth0.service` fails, run it again
-6) Set the user's password, which `sudo` needs: `# passwd daibar`
-7) Check in a second terminal that you can sign in as `daibar` with your key before you close the root session
+8) Set the user's password, which `sudo` needs: `# passwd daibar`
+9) Check in a second terminal that you can sign in as `daibar` with your key, and that `sudo` works, before you close the
+root session. Root can't sign in over SSH after that
 
 ## Offload jobs
 
